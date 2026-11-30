@@ -11,4 +11,5 @@ permissions:
 jobs:
   generate:
     uses: openmcp-project/build/.github/workflows/renovate-generate.lib.yaml@e99919dd152022ee8a7ebe2e9a4301bb3f2a03c9 # main
-    secrets: inherit
+    secrets:
+      app_private_key: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}

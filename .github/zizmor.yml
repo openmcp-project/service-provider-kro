@@ -1,0 +1,21 @@
+rules:
+  stale-action-refs:
+    # openmcp-project/build publishes no tags, so its reusable workflows are
+    # pinned to a commit on main, and Renovate keeps that pin current through
+    # the `# main` comment. This audit reports every such pin, and nothing in
+    # this repository can resolve it.
+    #
+    # The exceptions are per file, not inline. zizmor only honours an ignore
+    # comment on the `uses:` line itself, and any text after `# main` on that
+    # line makes Renovate skip the dependency as an unversioned reference, so
+    # the pin would stop being updated. The entries carry no line numbers, so
+    # editing a workflow does not invalidate them.
+    #
+    # Each listed file has exactly one call into openmcp-project/build. Only
+    # this audit is ignored there; all other audits still apply.
+    ignore:
+      - ci.yaml
+      - release.yaml
+      - renovate-generate.yaml
+      - reuse.yaml
+      - validate-pr-content.yaml
