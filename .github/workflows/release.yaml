@@ -5,12 +5,13 @@ on:
     branches:
       - main
 
-permissions:
-  contents: write # we need this to be able to push tags
-  pull-requests: read
+permissions: {}
 
 jobs:
   release_tag:
+    permissions:
+      contents: write # action-gh-release creates the GitHub release with GITHUB_TOKEN
+      pull-requests: read # the changelog step reads merged PRs (gh pr view)
     uses: openmcp-project/build/.github/workflows/release.lib.yaml@e99919dd152022ee8a7ebe2e9a4301bb3f2a03c9 # main
     secrets:
       app_private_key: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}
