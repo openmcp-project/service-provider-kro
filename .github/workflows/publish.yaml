@@ -20,6 +20,7 @@ jobs:
         with:
           app-id: 1312871 # opencontrolplane-ci GitHub App
           private-key: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}
+          permission-contents: read
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -28,6 +29,7 @@ jobs:
           fetch-tags: true
           fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
       - name: Publish
         uses: ./hack/common/.github/actions/publish
