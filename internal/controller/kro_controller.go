@@ -61,6 +61,9 @@ const (
 	// deletionBlockedRequeue is how long to wait before re-checking whether the
 	// user's kro resources have been removed and deletion may proceed.
 	deletionBlockedRequeue = 10 * time.Second
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	progressCheckInterval = 10 * time.Second
 
 	// conditionReasonError is the Ready condition reason used when a reconcile step fails.
 	conditionReasonError = "ReconcileError"
@@ -159,11 +162,10 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 
 	if ociPhase == apiv1alpha1.Ready && hrPhase == apiv1alpha1.Ready {
 		serviceprovider.StatusReady(svcobj)
-	} else {
-		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+		return ctrl.Result{}, nil
 	}
-	// The SPReconciler wrapper applies PollInterval as a fallback RequeueAfter.
-	return ctrl.Result{}, nil
+	serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+	return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 }
 
 // Delete is called on every delete event.

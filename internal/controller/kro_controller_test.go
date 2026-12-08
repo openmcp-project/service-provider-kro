@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	"github.com/fluxcd/pkg/apis/meta"
@@ -220,6 +221,67 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, conditionReasonError, cond.Reason)
 	assert.Contains(t, cond.Message, `requested "unrestricted", the provider config enforces "aggregation"`)
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
+	tests := []struct {
+		name             string
+		conditions       []metav1.Condition
+		wantRequeueAfter time.Duration
+		wantPhase        string
+	}{
+		{
+			name:             "not ready requeues",
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:       "ready doesn't requeue",
+			conditions: readyConditions,
+			wantPhase:  spruntime.StatusPhaseReady,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, sourcev1.AddToScheme(scheme))
+			require.NoError(t, helmv2.AddToScheme(scheme))
+
+			tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+			require.NoError(t, err)
+			platformClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(
+					&sourcev1.OCIRepository{
+						ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
+						Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.conditions},
+					},
+					&helmv2.HelmRelease{
+						ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+						Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions},
+					},
+				).
+				Build()
+
+			obj := &apiv1alpha1.Kro{
+				ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+				Spec:       apiv1alpha1.KroSpec{Version: testKroVersion},
+			}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: testKroVersion}},
+				},
+			}
+			r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+
+			res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: fakeMCPCluster(t, 0, nil)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, tc.wantPhase, obj.Status.Phase)
+		})
+	}
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
