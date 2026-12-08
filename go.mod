@@ -1,6 +1,6 @@
 module github.com/openmcp-project/service-provider-kro
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/fluxcd/helm-controller/api v1.7.2
