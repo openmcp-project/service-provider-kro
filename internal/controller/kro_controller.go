@@ -100,13 +100,11 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	}
 	l.Info("resolved requested version", "version", version.Version, "chartVersion", version.ChartVersion, "chartURL", version.GetChartURL())
 
-	helmValues, rbacMode, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, version.LockRBACMode)
+	helmValues, err := r.effectiveHelmValues(ctx, svcobj, version, tenantNamespace)
 	if err != nil {
-		l.Info("failed to resolve helm values", "rbacMode", svcobj.Spec.RBACMode, "error", err.Error())
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
-	logRBACMode(ctx, svcobj, rbacMode)
 
 	if err := r.replicateChartPullSecret(ctx, version.ChartPullSecret, tenantNamespace); err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
@@ -273,6 +271,35 @@ func managedResources(tenantNamespace string, phase apiv1alpha1.InstancePhase) [
 	}
 }
 
+// effectiveHelmValues returns the Helm values of the version with the effective rbac mode of
+// the Kro instance applied.
+func (r *KroReconciler) effectiveHelmValues(ctx context.Context, svcobj *apiv1alpha1.Kro, version apiv1alpha1.KroVersion, namespace string) (*apiextensionsv1.JSON, error) {
+	fallback := func() (apiv1alpha1.RBACMode, error) { return r.fallbackRBACMode(ctx, namespace) }
+	values, mode, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, fallback, version.LockRBACMode)
+	if err != nil {
+		logf.FromContext(ctx).Info("failed to resolve helm values", "rbacMode", svcobj.Spec.RBACMode, "error", err.Error())
+		return nil, err
+	}
+	logRBACMode(ctx, svcobj, mode)
+	return values, nil
+}
+
+// fallbackRBACMode returns the rbac mode used when neither the Kro instance nor the
+// ProviderConfig sets one. A new instance gets DefaultRBACMode. An existing instance,
+// identified by its HelmRelease, keeps the mode it is installed with, so that changing
+// the default does not change the permissions of a running kro controller.
+func (r *KroReconciler) fallbackRBACMode(ctx context.Context, namespace string) (apiv1alpha1.RBACMode, error) {
+	helmRel := &helmv2.HelmRelease{}
+	key := client.ObjectKey{Name: HelmReleaseName, Namespace: namespace}
+	if err := r.PlatformCluster.Client().Get(ctx, key, helmRel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return apiv1alpha1.DefaultRBACMode, nil
+		}
+		return "", fmt.Errorf("failed to get HelmRelease to determine installed rbac mode: %w", err)
+	}
+	return InstalledRBACMode(helmRel.Spec.Values)
+}
+
 // logRBACMode logs the effective rbac mode of a Kro instance, and a deprecation warning
 // while that mode is unrestricted.
 func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.RBACMode) {
@@ -281,8 +308,9 @@ func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.
 	if mode != apiv1alpha1.RBACModeUnrestricted {
 		return
 	}
-	l.Info("DEPRECATION: rbac mode default value \"unrestricted\" is deprecated and it will change to \"aggregation\" in a future release; "+
-		"update your RBAC so kro works in aggregation mode, then set rbac.mode to \"aggregation\" in the ProviderConfig helmValues",
+	l.Info("DEPRECATION: rbac mode \"unrestricted\" is deprecated; new instances default to \"aggregation\". "+
+		"Update your RBAC so kro works in aggregation mode, then set spec.rbacMode to \"aggregation\" "+
+		"or rbac.mode to \"aggregation\" in the ProviderConfig helmValues",
 		"name", svcobj.Name, "namespace", svcobj.Namespace)
 }
 

@@ -49,17 +49,19 @@ func ExtractHelmValues(values *apiextensionsv1.JSON) (*HelmValues, error) {
 
 // ResolveHelmValues returns the ProviderConfig's raw Helm values with `rbac.mode` set to the
 // effective mode, along with that mode. A requested mode overrides the ProviderConfig's, and
-// DefaultRBACMode is used when nothing is set. When locked, a requested mode differing from
-// the ProviderConfig's results in `ErrRBACModeLocked` error. All other values are preserved.
-func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACMode, locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
+// fallback is used when nothing is set. When locked, a requested mode differing from the
+// ProviderConfig's (or fallback) results in `ErrRBACModeLocked` error. All other values are preserved.
+// fallback is called only when its result is needed, so an error it returns cannot block an
+// instance whose mode is set explicitly.
+func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACMode, fallback func() (apiv1alpha1.RBACMode, error), locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
 	parsed, rbac, err := fetchRBACValue(values)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to fetch RBAC settings in values settings: %w", err)
 	}
 
-	configured := apiv1alpha1.DefaultRBACMode
-	if m, ok := rbac["mode"].(string); ok && m != "" {
-		configured = apiv1alpha1.RBACMode(m)
+	configured, err := configuredRBACMode(rbac, requested == "" || locked, fallback)
+	if err != nil {
+		return nil, "", err
 	}
 	mode := configured
 	if requested != "" {
@@ -76,6 +78,18 @@ func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACM
 		return nil, "", fmt.Errorf("failed to encode helm values: %w", err)
 	}
 	return &apiextensionsv1.JSON{Raw: raw}, mode, nil
+}
+
+// configuredRBACMode returns `rbac.mode` from the ProviderConfig's values. If that is unset
+// and the mode is needed, it returns the result of fallback. Otherwise it returns "".
+func configuredRBACMode(rbac map[string]any, needed bool, fallback func() (apiv1alpha1.RBACMode, error)) (apiv1alpha1.RBACMode, error) {
+	if m, ok := rbac["mode"].(string); ok && m != "" {
+		return apiv1alpha1.RBACMode(m), nil
+	}
+	if !needed {
+		return "", nil
+	}
+	return fallback()
 }
 
 // fetchRBACValue grabs the RBAC value from the parsed helm values and gives it back
@@ -105,4 +119,20 @@ func fetchRBACValue(values *apiextensionsv1.JSON) (map[string]any, map[string]an
 	}
 
 	return parsed, rbac, nil
+}
+
+// InstalledRBACMode returns the `rbac.mode` an existing HelmRelease installs kro with.
+// Releases created before the mode was managed carry no `rbac.mode`, so kro runs with the
+// chart default, which is unrestricted.
+func InstalledRBACMode(values *apiextensionsv1.JSON) (apiv1alpha1.RBACMode, error) {
+	_, rbac, err := fetchRBACValue(values)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch RBAC settings in installed values: %w", err)
+	}
+	switch m, _ := rbac["mode"].(string); apiv1alpha1.RBACMode(m) {
+	case apiv1alpha1.RBACModeAggregation:
+		return apiv1alpha1.RBACModeAggregation, nil
+	default:
+		return apiv1alpha1.RBACModeUnrestricted, nil
+	}
 }

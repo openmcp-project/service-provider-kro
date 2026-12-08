@@ -208,9 +208,9 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 			}},
 		},
 	}
-	r := &KroReconciler{}
+	r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", fakePlatformClient(t))}
 
-	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{})
+	res, err := r.CreateOrUpdate(t.Context(), obj, pc, clusteraccess.ClusterContext{})
 	require.NoError(t, err)
 	assert.Zero(t, res.RequeueAfter)
 	assert.Equal(t, spruntime.StatusPhaseProgressing, obj.Status.Phase)
@@ -220,6 +220,141 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, conditionReasonError, cond.Reason)
 	assert.Contains(t, cond.Message, `requested "unrestricted", the provider config enforces "aggregation"`)
+}
+
+// TestCreateOrUpdate_DefaultRBACMode verifies that only new instances get the default rbac
+// mode, and that existing instances keep the mode their HelmRelease installs.
+func TestCreateOrUpdate_DefaultRBACMode(t *testing.T) {
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		installed     *apiextensionsv1.JSON
+		existing      bool
+		requested     apiv1alpha1.RBACMode
+		providerValue *apiextensionsv1.JSON
+		wantMode      apiv1alpha1.RBACMode
+		wantErr       bool
+	}{
+		{
+			name:     "new instance uses aggregation",
+			wantMode: apiv1alpha1.RBACModeAggregation,
+		},
+		{
+			name:      "existing unrestricted instance stays unrestricted",
+			existing:  true,
+			installed: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"unrestricted"}}`)},
+			wantMode:  apiv1alpha1.RBACModeUnrestricted,
+		},
+		{
+			name:     "existing instance without installed rbac mode stays unrestricted",
+			existing: true,
+			wantMode: apiv1alpha1.RBACModeUnrestricted,
+		},
+		{
+			name:      "existing aggregation instance stays aggregation",
+			existing:  true,
+			installed: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"aggregation"}}`)},
+			wantMode:  apiv1alpha1.RBACModeAggregation,
+		},
+		{
+			name:      "spec on existing instance switches mode",
+			existing:  true,
+			installed: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"unrestricted"}}`)},
+			requested: apiv1alpha1.RBACModeAggregation,
+			wantMode:  apiv1alpha1.RBACModeAggregation,
+		},
+		{
+			name:          "provider config on existing instance switches mode",
+			existing:      true,
+			installed:     &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"unrestricted"}}`)},
+			providerValue: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"aggregation"}}`)},
+			wantMode:      apiv1alpha1.RBACModeAggregation,
+		},
+		{
+			name:      "spec on new instance can still request unrestricted",
+			requested: apiv1alpha1.RBACModeUnrestricted,
+			wantMode:  apiv1alpha1.RBACModeUnrestricted,
+		},
+		{
+			name:      "spec repairs malformed installed values",
+			existing:  true,
+			installed: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":"x"}`)},
+			requested: apiv1alpha1.RBACModeAggregation,
+			wantMode:  apiv1alpha1.RBACModeAggregation,
+		},
+		{
+			name:      "malformed installed values without any mode set fail",
+			existing:  true,
+			installed: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":"x"}`)},
+			wantErr:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []client.Object
+			if tc.existing {
+				objs = append(objs, &helmv2.HelmRelease{
+					ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+					Spec:       helmv2.HelmReleaseSpec{Values: tc.installed},
+				})
+			}
+			platformClient := fakePlatformClient(t, objs...)
+			r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+			obj := &apiv1alpha1.Kro{
+				ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+				Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: tc.requested},
+			}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: testKroVersion, HelmValues: tc.providerValue}},
+				},
+			}
+
+			_, err := r.CreateOrUpdate(t.Context(), obj, pc, clusteraccess.ClusterContext{})
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			helmRel := &helmv2.HelmRelease{}
+			require.NoError(t, platformClient.Get(t.Context(), client.ObjectKey{Name: HelmReleaseName, Namespace: tenantNamespace}, helmRel))
+			got, err := InstalledRBACMode(helmRel.Spec.Values)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMode, got)
+		})
+	}
+}
+
+func TestFallbackRBACMode_GetError(t *testing.T) {
+	platformClient := fake.NewClientBuilder().
+		WithScheme(platformScheme(t)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("boom")
+			},
+		}).
+		Build()
+	r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+
+	_, err := r.fallbackRBACMode(t.Context(), "ns")
+	require.ErrorContains(t, err, "boom")
+}
+
+func platformScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, sourcev1.AddToScheme(scheme))
+	require.NoError(t, helmv2.AddToScheme(scheme))
+	return scheme
+}
+
+func fakePlatformClient(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+	return fake.NewClientBuilder().WithScheme(platformScheme(t)).WithObjects(objs...).Build()
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
