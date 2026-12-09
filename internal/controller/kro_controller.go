@@ -62,7 +62,8 @@ const (
 	// user's kro resources have been removed and deletion may proceed.
 	deletionBlockedRequeue = 10 * time.Second
 	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
-	// Status changes of the managed resources don't trigger a reconcile, and the runtime only requeues every ~30m on its own.
+	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
 
 	// conditionReasonError is the Ready condition reason used when a reconcile step fails.
@@ -133,8 +134,8 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 
 	l.Info("Done reconciling Kro resource", "name", svcobj.Name)
 
-	ociPhase, ociMsg := resourceStatus(ociRepo.Status.Conditions)
-	hrPhase, hrMsg := resourceStatus(helmRel.Status.Conditions)
+	ociPhase, ociMsg := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
+	hrPhase, hrMsg := resourceStatus(helmRel.Generation, helmRel.Status.Conditions)
 	svcobj.Status.Resources = []apiv1alpha1.ManagedResource{
 		{
 			TypedObjectReference: corev1.TypedObjectReference{
@@ -160,12 +161,25 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 		},
 	}
 
-	if ociPhase == apiv1alpha1.Ready && hrPhase == apiv1alpha1.Ready {
+	return readinessResult(svcobj, ociPhase, hrPhase), nil
+}
+
+// readinessResult sets the status of the Kro object from the phases of its managed resources
+// and returns when to check them again.
+func readinessResult(svcobj *apiv1alpha1.Kro, ociPhase, hrPhase apiv1alpha1.InstancePhase) ctrl.Result {
+	switch {
+	case ociPhase == apiv1alpha1.Ready && hrPhase == apiv1alpha1.Ready:
 		serviceprovider.StatusReady(svcobj)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}
+	case ociPhase == apiv1alpha1.Failed || hrPhase == apiv1alpha1.Failed:
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the Kro object
+		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	default:
+		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
-	serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
-	return ctrl.Result{RequeueAfter: progressCheckInterval}, nil
 }
 
 // Delete is called on every delete event.
@@ -288,17 +302,26 @@ func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.
 		"name", svcobj.Name, "namespace", svcobj.Namespace)
 }
 
-// resourceStatus maps a Flux resource's Ready condition to an InstancePhase.
-// Returns Ready with an empty message when ready, otherwise Progressing with
-// the Ready condition's message (or empty if the condition is absent).
-func resourceStatus(conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string) {
-	if apimeta.IsStatusConditionTrue(conditions, meta.ReadyCondition) {
+// resourceStatus maps a Flux resource's conditions to an InstancePhase.
+// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
+// current generation, it belongs to an older spec, so the resource is Progressing. Otherwise it returns
+// Ready with an empty message when ready, Failed with the Stalled condition's message when Flux has
+// stopped retrying, and Progressing with the Ready condition's message in all other cases.
+func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string) {
+	ready := apimeta.FindStatusCondition(conditions, meta.ReadyCondition)
+	if ready == nil {
+		return apiv1alpha1.Progressing, ""
+	}
+	if ready.ObservedGeneration != generation {
+		return apiv1alpha1.Progressing, "Waiting for Flux to reconcile the latest changes"
+	}
+	if ready.Status == metav1.ConditionTrue {
 		return apiv1alpha1.Ready, ""
 	}
-	if cond := apimeta.FindStatusCondition(conditions, meta.ReadyCondition); cond != nil {
-		return apiv1alpha1.Progressing, cond.Message
+	if stalled := apimeta.FindStatusCondition(conditions, meta.StalledCondition); stalled != nil && stalled.Status == metav1.ConditionTrue {
+		return apiv1alpha1.Failed, stalled.Message
 	}
-	return apiv1alpha1.Progressing, ""
+	return apiv1alpha1.Progressing, ready.Message
 }
 
 // replicateChartPullSecret copies the named secret from the controller's namespace

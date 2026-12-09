@@ -56,6 +56,7 @@ const (
 func TestResourceStatus(t *testing.T) {
 	tests := []struct {
 		name       string
+		generation int64
 		conditions []metav1.Condition
 		wantPhase  apiv1alpha1.InstancePhase
 		wantMsg    string
@@ -113,11 +114,59 @@ func TestResourceStatus(t *testing.T) {
 			wantPhase: apiv1alpha1.Progressing,
 			wantMsg:   "",
 		},
+		{
+			name: "stalled carries stalled message",
+			conditions: []metav1.Condition{
+				{
+					Type:    meta.ReadyCondition,
+					Status:  metav1.ConditionFalse,
+					Message: "install failed",
+				},
+				{
+					Type:    meta.StalledCondition,
+					Status:  metav1.ConditionTrue,
+					Message: "install retries exhausted",
+				},
+			},
+			wantPhase: apiv1alpha1.Failed,
+			wantMsg:   "install retries exhausted",
+		},
+		{
+			name:       "ready of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{
+					Type:               meta.ReadyCondition,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+				},
+			},
+			wantPhase: apiv1alpha1.Progressing,
+			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+		},
+		{
+			name:       "stalled of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{
+					Type:               meta.ReadyCondition,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 1,
+				},
+				{
+					Type:               meta.StalledCondition,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+				},
+			},
+			wantPhase: apiv1alpha1.Progressing,
+			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			phase, msg := resourceStatus(tc.conditions)
+			phase, msg := resourceStatus(tc.generation, tc.conditions)
 			if phase != tc.wantPhase {
 				t.Errorf("phase: got %q, want %q", phase, tc.wantPhase)
 			}
@@ -225,9 +274,15 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 
 func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
+	stalledConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed"},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
+	}
 	tests := []struct {
 		name             string
-		conditions       []metav1.Condition
+		ociConditions    []metav1.Condition
+		hrConditions     []metav1.Condition
+		hrGeneration     int64
 		wantRequeueAfter time.Duration
 		wantPhase        string
 	}{
@@ -237,9 +292,36 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
-			name:       "ready doesn't requeue",
-			conditions: readyConditions,
-			wantPhase:  spruntime.StatusPhaseReady,
+			name:             "only OCIRepository ready requeues",
+			ociConditions:    readyConditions,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "only HelmRelease ready requeues",
+			hrConditions:     readyConditions,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease ready for an older generation requeues",
+			ociConditions:    readyConditions,
+			hrConditions:     readyConditions,
+			hrGeneration:     1,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:          "stalled HelmRelease doesn't requeue",
+			ociConditions: readyConditions,
+			hrConditions:  stalledConditions,
+			wantPhase:     spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:          "ready doesn't requeue",
+			ociConditions: readyConditions,
+			hrConditions:  readyConditions,
+			wantPhase:     spruntime.StatusPhaseReady,
 		},
 	}
 	for _, tc := range tests {
@@ -256,11 +338,11 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 				WithObjects(
 					&sourcev1.OCIRepository{
 						ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
-						Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.conditions},
+						Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConditions},
 					},
 					&helmv2.HelmRelease{
-						ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
-						Status:     helmv2.HelmReleaseStatus{Conditions: tc.conditions},
+						ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace, Generation: tc.hrGeneration},
+						Status:     helmv2.HelmReleaseStatus{Conditions: tc.hrConditions},
 					},
 				).
 				Build()
