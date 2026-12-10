@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
@@ -135,7 +136,7 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	l.Info("Done reconciling Kro resource", "name", svcobj.Name)
 
 	ociPhase, ociMsg := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
-	hrPhase, hrMsg := resourceStatus(helmRel.Generation, helmRel.Status.Conditions)
+	hrPhase, hrMsg := helmReleaseStatus(helmRel, ociRepo)
 	svcobj.Status.Resources = []apiv1alpha1.ManagedResource{
 		{
 			TypedObjectReference: corev1.TypedObjectReference{
@@ -171,14 +172,22 @@ func readinessResult(svcobj *apiv1alpha1.Kro, ociPhase, hrPhase apiv1alpha1.Inst
 	case ociPhase == apiv1alpha1.Ready && hrPhase == apiv1alpha1.Ready:
 		serviceprovider.StatusReady(svcobj)
 		return ctrl.Result{}
-	case ociPhase == apiv1alpha1.Failed || hrPhase == apiv1alpha1.Failed:
+	case ociPhase == apiv1alpha1.Failed:
+		// The HelmRelease installs from the OCIRepository, so the dependency runs source -> release.
+		// A stalled source can't be cleared from downstream: a HelmRelease that is still progressing is
+		// only waiting on a dead source. Report the stall instead of polling it forever as Progressing.
+		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	case ociPhase == apiv1alpha1.Progressing || hrPhase == apiv1alpha1.Progressing:
+		// A resource that is still progressing can clear the other one's failure, e.g. a new chart
+		// version from the OCIRepository makes helm-controller retry a stalled HelmRelease.
+		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
+	default:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the Kro object
 		// triggers a reconcile; otherwise the runtime's default requeue checks again.
 		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
 		return ctrl.Result{}
-	default:
-		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
 }
 
@@ -322,6 +331,34 @@ func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha
 		return apiv1alpha1.Failed, stalled.Message
 	}
 	return apiv1alpha1.Progressing, ready.Message
+}
+
+// helmReleaseStatus is resourceStatus for the HelmRelease. The chart version is set on the OCIRepository,
+// so a version change doesn't change the HelmRelease's generation, and its Ready or Stalled condition can
+// still belong to the previous chart. helm-controller records the digest of the artifact it last
+// attempted; until that matches the OCIRepository's current artifact, the HelmRelease is Progressing.
+func helmReleaseStatus(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) (apiv1alpha1.InstancePhase, string) {
+	phase, msg := resourceStatus(hr.Generation, hr.Status.Conditions)
+	if phase == apiv1alpha1.Progressing {
+		return phase, msg
+	}
+	// phase is Ready or Failed, both referring to the chart helm-controller last attempted. If that
+	// isn't the OCIRepository's current artifact, the verdict belongs to an older chart the HelmRelease
+	// hasn't caught up to yet, so it is still progressing. With no current artifact there is nothing to
+	// catch up to, so keep the HelmRelease's own verdict rather than masking a failure as progress.
+	if ociRepo.Status.Artifact != nil && hr.Status.LastAttemptedRevisionDigest != artifactDigest(ociRepo.Status.Artifact.Revision) {
+		return apiv1alpha1.Progressing, "Waiting for Flux to apply the current chart"
+	}
+	return phase, msg
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 // replicateChartPullSecret copies the named secret from the controller's namespace

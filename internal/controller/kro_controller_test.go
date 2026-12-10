@@ -273,6 +273,12 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 }
 
 func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	const (
+		currentRevision  = testKroVersion + "@sha256:current"
+		currentDigest    = "sha256:current"
+		previousRevision = "0.9.2@sha256:previous"
+		previousDigest   = "sha256:previous"
+	)
 	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
 	stalledConditions := []metav1.Condition{
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed"},
@@ -281,8 +287,10 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 	tests := []struct {
 		name             string
 		ociConditions    []metav1.Condition
+		ociRevision      string
 		hrConditions     []metav1.Condition
 		hrGeneration     int64
+		hrDigest         string
 		wantRequeueAfter time.Duration
 		wantPhase        string
 	}{
@@ -294,33 +302,74 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 		{
 			name:             "only OCIRepository ready requeues",
 			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
 			wantRequeueAfter: progressCheckInterval,
 			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
 			name:             "only HelmRelease ready requeues",
 			hrConditions:     readyConditions,
+			hrDigest:         currentDigest,
 			wantRequeueAfter: progressCheckInterval,
 			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
 			name:             "HelmRelease ready for an older generation requeues",
 			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
 			hrConditions:     readyConditions,
 			hrGeneration:     1,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease ready for the previous chart requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     readyConditions,
+			hrDigest:         previousDigest,
 			wantRequeueAfter: progressCheckInterval,
 			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
 			name:          "stalled HelmRelease doesn't requeue",
 			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
 			hrConditions:  stalledConditions,
+			hrDigest:      currentDigest,
+			wantPhase:     spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease stalled on the previous chart requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "stalled HelmRelease while the OCIRepository is progressing requeues",
+			ociRevision:      previousRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			// Mirror of the case above: a stalled source can't be cleared by a progressing HelmRelease
+			// waiting on it, so polling is futile. Surface the stall and stop requeuing.
+			name:          "stalled OCIRepository while the HelmRelease is progressing doesn't requeue",
+			ociConditions: stalledConditions,
 			wantPhase:     spruntime.StatusPhaseProgressing,
 		},
 		{
 			name:          "ready doesn't requeue",
 			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
 			hrConditions:  readyConditions,
+			hrDigest:      currentDigest,
 			wantPhase:     spruntime.StatusPhaseReady,
 		},
 	}
@@ -333,16 +382,20 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 
 			tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
 			require.NoError(t, err)
+			ociRepo := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
+				Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConditions},
+			}
+			if tc.ociRevision != "" {
+				ociRepo.Status.Artifact = &meta.Artifact{Revision: tc.ociRevision}
+			}
 			platformClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(
-					&sourcev1.OCIRepository{
-						ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
-						Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConditions},
-					},
+					ociRepo,
 					&helmv2.HelmRelease{
 						ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace, Generation: tc.hrGeneration},
-						Status:     helmv2.HelmReleaseStatus{Conditions: tc.hrConditions},
+						Status:     helmv2.HelmReleaseStatus{Conditions: tc.hrConditions, LastAttemptedRevisionDigest: tc.hrDigest},
 					},
 				).
 				Build()
@@ -364,6 +417,11 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			assert.Equal(t, tc.wantPhase, obj.Status.Phase)
 		})
 	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	assert.Equal(t, "sha256:abc", artifactDigest("0.1.0@sha256:abc"))
+	assert.Equal(t, "sha256:abc", artifactDigest("sha256:abc"))
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
