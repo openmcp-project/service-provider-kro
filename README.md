@@ -187,3 +187,54 @@ Copyright OpenControlPlane contributors. Please see our [LICENSE](LICENSE) for c
 <p align="center">
   Copyright Linux Foundation Europe. For web site terms of use, trademark policy and other project policies please see <a href="https://linuxfoundation.eu/en/policies">https://linuxfoundation.eu/en/policies</a>.
 </p>
+
+## Controllers on the platform cluster
+
+The default `--service-controller-cluster=mcp` installs kro on the managed control plane.
+Use `--service-controller-cluster=platform` for an MCP API without worker nodes,
+including a KCP workspace. This mode installs kro controller pods into the existing
+platform cluster's stable tenant namespace for the service instance. It does not request
+or provision a workload cluster.
+
+The platform cluster must run the Flux source and Helm controllers. The provider
+needs write access to Namespaces, Secrets, and Flux resources in the tenant namespace.
+The MCP must already expose the kro CRDs. In this mode the `HelmRelease` skips CRD
+installation and uses `opencontrolplane-runtime/pkg/serviceprovider/remoteplacement`
+Kustomize post-renderers to strip chart-rendered `CustomResourceDefinition` and RBAC
+resources (`ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding`), disable
+ServiceAccount token automounting on the kro controller Deployment, mount
+`sp-kro-mcp-access` through `KUBECONFIG=/etc/open-control-plane/mcp/kubeconfig`, and
+record its SHA256 digest in `open-control-plane.io/mcp-credential-hash` to roll pods on
+credential rotation. Because chart RBAC manifests are stripped and the controller uses
+the MCP access credential directly, `rbacMode: aggregation` is rejected in platform
+placement mode. Chart-specific settings for remote mode (such as disabling
+`deployment.leaderElection`, which cannot read the disabled platform ServiceAccount
+namespace file, or `config.allowCRDManagement`) are configured through
+`ProviderConfig.spec.versions[].helmValues`.
+Image pull secrets referenced in `helmValues.imagePullSecrets` are replicated into the
+tenant namespace on the platform cluster.
+
+Deletion blocks while `ResourceGraphDefinition` objects remain on the MCP, then removes
+the `HelmRelease` and `OCIRepository` before deleting `sp-kro-mcp-access`. Choose the
+placement before installing a service; moving an existing installation between clusters
+is not a supported migration operation.
+
+## Shared onboarding mode
+
+Set `--onboarding-kubeconfig-label=openmcp.cloud/onboarding-kubeconfig` to
+watch labelled kubeconfig Secrets in the provider pod namespace. This uses the
+kubeconfig provider from multicluster-runtime; it does not require a KCP-specific
+provider in this binary. Leave the flag empty for the existing single onboarding
+cluster mode.
+
+Each Secret must have the selected label set to `"true"`, a `kubeconfig` data
+entry, and a name equal to its globally unique onboarding namespace. Only service
+objects in that namespace are accepted. The installation supplies and rotates the
+credentials and removes the Secret after service cleanup. Use a separate
+registration namespace for each provider and restrict Secret writes to the
+registration owner.
+
+This mode shares the service-provider process across tenants. It does not combine
+managed service instances. Combine it with `--service-controller-cluster=platform`
+when tenant APIs have no worker nodes. The installation must provision the service
+API before registration; the single-cluster `init` command is not used in this mode.

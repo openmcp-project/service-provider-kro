@@ -18,7 +18,10 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
@@ -28,7 +31,9 @@ import (
 	libutils "github.com/openmcp-project/openmcp-operator/lib/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -42,6 +47,7 @@ import (
 
 	spruntime "github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/remoteplacement"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-kro/api/v1alpha1"
 )
@@ -373,4 +379,398 @@ func TestDelete_BlockedByResourceGraphDefinitions(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Contains(t, cond.Message, "deletion blocked")
 	assert.Contains(t, cond.Message, "2 kro ResourceGraphDefinition")
+}
+
+func newTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, sourcev1.AddToScheme(scheme))
+	require.NoError(t, helmv2.AddToScheme(scheme))
+	return scheme
+}
+
+func TestCreateOrUpdate_MCPPlacement(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	platformClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "chart-pull", Namespace: "provider-ns"},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "img-pull", Namespace: "provider-ns"},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"img":{}}}`)},
+			},
+		).
+		Build()
+	mcpClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	obj := &apiv1alpha1.Kro{
+		ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+		Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: apiv1alpha1.RBACModeUnrestricted},
+	}
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.KroVersion{{
+				Version:         testKroVersion,
+				ChartVersion:    "0.9.3",
+				ChartPullSecret: "chart-pull",
+				HelmValues:      &apiextensionsv1.JSON{Raw: []byte(`{"imagePullSecrets":[{"name":"img-pull"}],"config":{"logLevel":"info"}}`)},
+			}},
+		},
+	}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		PodNamespace:    "provider-ns",
+		Placement:       remoteplacement.PlacementMCP,
+	}
+	clusterCtx := clusteraccess.ClusterContext{
+		MCPCluster:         clusters.NewTestClusterFromClient("mcp", mcpClient),
+		MCPAccessSecretKey: client.ObjectKey{Namespace: tenantNamespace, Name: "mcp-access"},
+	}
+
+	_, err = r.CreateOrUpdate(context.Background(), obj, pc, clusterCtx)
+	require.NoError(t, err)
+
+	hr := &helmv2.HelmRelease{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, hr))
+	assert.Equal(t, apiv1alpha1.DefaultReleaseName, hr.Spec.ReleaseName)
+	assert.Equal(t, KroSystemNamespace, hr.Spec.TargetNamespace)
+	assert.Equal(t, KroSystemNamespace, hr.Spec.StorageNamespace)
+	assert.Equal(t, helmv2.Create, hr.Spec.Install.CRDs)
+	assert.True(t, hr.Spec.Install.CreateNamespace)
+	assert.Equal(t, helmv2.CreateReplace, hr.Spec.Upgrade.CRDs)
+	assert.Empty(t, hr.Spec.PostRenderers)
+	require.NotNil(t, hr.Spec.KubeConfig)
+	require.NotNil(t, hr.Spec.KubeConfig.SecretRef)
+	assert.Equal(t, "mcp-access", hr.Spec.KubeConfig.SecretRef.Name)
+	assert.Equal(t, "kubeconfig", hr.Spec.KubeConfig.SecretRef.Key)
+
+	// Image pull secret replicated to kro-system on MCP, NOT to tenantNamespace on platform.
+	mcpImgSecret := &corev1.Secret{}
+	require.NoError(t, mcpClient.Get(context.Background(), client.ObjectKey{Namespace: KroSystemNamespace, Name: "img-pull"}, mcpImgSecret))
+	assert.Equal(t, []byte(`{"auths":{"img":{}}}`), mcpImgSecret.Data[corev1.DockerConfigJsonKey])
+	err = platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: "img-pull"}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err))
+
+	// Remote credential copy must NOT be created in mcp placement.
+	err = platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestCreateOrUpdate_PlatformPlacement(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	kubeconfigV1 := []byte("apiVersion: v1\nkind: Config\ncurrent-context: ctx-1\n")
+	hashV1 := fmt.Sprintf("%x", sha256.Sum256(kubeconfigV1))
+
+	platformClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "mcp-access", Namespace: tenantNamespace},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{"kubeconfig": kubeconfigV1},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "chart-pull", Namespace: "provider-ns"},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "img-pull", Namespace: "provider-ns"},
+				Type:       corev1.SecretTypeDockerConfigJson,
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"img":{}}}`)},
+			},
+		).
+		Build()
+	mcpClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	obj := &apiv1alpha1.Kro{
+		ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+		Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: apiv1alpha1.RBACModeUnrestricted},
+	}
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.KroVersion{{
+				Version:         testKroVersion,
+				ChartVersion:    "0.10.0",
+				ChartPullSecret: "chart-pull",
+				HelmValues:      &apiextensionsv1.JSON{Raw: []byte(`{"imagePullSecrets":[{"name":"img-pull"}],"config":{"logLevel":"debug"}}`)},
+			}},
+		},
+	}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		PodNamespace:    "provider-ns",
+		Placement:       remoteplacement.PlacementPlatform,
+	}
+	clusterCtx := clusteraccess.ClusterContext{
+		MCPCluster:         clusters.NewTestClusterFromClient("mcp", mcpClient),
+		MCPAccessSecretKey: client.ObjectKey{Namespace: tenantNamespace, Name: "mcp-access"},
+	}
+
+	_, err = r.CreateOrUpdate(context.Background(), obj, pc, clusterCtx)
+	require.NoError(t, err)
+
+	// tenantNamespace ensured on platform cluster.
+	ns := &corev1.Namespace{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Name: tenantNamespace}, ns))
+
+	// MCP credential copied to sp-kro-mcp-access in tenantNamespace.
+	credCopy := &corev1.Secret{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, credCopy))
+	assert.Equal(t, corev1.SecretTypeOpaque, credCopy.Type)
+	assert.Equal(t, kubeconfigV1, credCopy.Data["kubeconfig"])
+
+	// Image pull secret replicated to tenantNamespace on platform cluster, NOT kro-system on MCP.
+	platImgSecret := &corev1.Secret{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: "img-pull"}, platImgSecret))
+	assert.Equal(t, []byte(`{"auths":{"img":{}}}`), platImgSecret.Data[corev1.DockerConfigJsonKey])
+	err = mcpClient.Get(context.Background(), client.ObjectKey{Namespace: KroSystemNamespace, Name: "img-pull"}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err))
+
+	// HelmRelease targets tenantNamespace locally on platform cluster without spec.kubeConfig.
+	hr := &helmv2.HelmRelease{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, hr))
+	assert.Nil(t, hr.Spec.KubeConfig)
+	assert.Equal(t, fmt.Sprintf("%s-kro", tenantNamespace), hr.Spec.ReleaseName)
+	assert.Equal(t, tenantNamespace, hr.Spec.TargetNamespace)
+	assert.Equal(t, tenantNamespace, hr.Spec.StorageNamespace)
+	assert.Equal(t, helmv2.Skip, hr.Spec.Install.CRDs)
+	assert.False(t, hr.Spec.Install.CreateNamespace)
+	assert.Equal(t, helmv2.Skip, hr.Spec.Upgrade.CRDs)
+	require.Len(t, hr.Spec.PostRenderers, 1)
+	require.Len(t, hr.Spec.PostRenderers[0].Kustomize.Patches, 6)
+	assert.Equal(t, "CustomResourceDefinition", hr.Spec.PostRenderers[0].Kustomize.Patches[0].Target.Kind)
+	assert.Contains(t, hr.Spec.PostRenderers[0].Kustomize.Patches[0].Patch, "$patch: delete")
+	assert.Equal(t, remoteDeploymentLabelSelector, hr.Spec.PostRenderers[0].Kustomize.Patches[5].Target.LabelSelector)
+	assert.Contains(t, hr.Spec.PostRenderers[0].Kustomize.Patches[5].Patch, hashV1)
+	assert.Contains(t, hr.Spec.PostRenderers[0].Kustomize.Patches[5].Patch, `"name":"kro"`)
+	assert.Contains(t, hr.Spec.PostRenderers[0].Kustomize.Patches[5].Patch, RemoteCredentialName)
+
+	var vals struct {
+		RBAC struct {
+			Mode string `json:"mode"`
+		} `json:"rbac"`
+		Config struct {
+			LogLevel string `json:"logLevel"`
+		} `json:"config"`
+	}
+	require.NotNil(t, hr.Spec.Values)
+	require.NoError(t, json.Unmarshal(hr.Spec.Values.Raw, &vals))
+	assert.Equal(t, "unrestricted", vals.RBAC.Mode)
+	assert.Equal(t, "debug", vals.Config.LogLevel)
+
+	// Rotate the MCP kubeconfig and verify both sp-kro-mcp-access and the postRenderer hash annotation update.
+	kubeconfigV2 := []byte("apiVersion: v1\nkind: Config\ncurrent-context: ctx-2\n")
+	hashV2 := fmt.Sprintf("%x", sha256.Sum256(kubeconfigV2))
+	src := &corev1.Secret{}
+	require.NoError(t, platformClient.Get(context.Background(), clusterCtx.MCPAccessSecretKey, src))
+	src.Data["kubeconfig"] = kubeconfigV2
+	require.NoError(t, platformClient.Update(context.Background(), src))
+
+	_, err = r.CreateOrUpdate(context.Background(), obj, pc, clusterCtx)
+	require.NoError(t, err)
+
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, credCopy))
+	assert.Equal(t, kubeconfigV2, credCopy.Data["kubeconfig"])
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, hr))
+	assert.Contains(t, hr.Spec.PostRenderers[0].Kustomize.Patches[5].Patch, hashV2)
+}
+
+func TestCreateOrUpdate_PlatformPlacement_RejectsAggregationRBAC(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	platformClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	obj := &apiv1alpha1.Kro{
+		ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+		Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: apiv1alpha1.RBACModeAggregation},
+	}
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: "0.10.0"}},
+		},
+	}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		PodNamespace:    "provider-ns",
+		Placement:       remoteplacement.PlacementPlatform,
+	}
+
+	_, err = r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{})
+	// IgnoreInvalidUserInput suppresses requeue while marking status Progressing with ReconcileError.
+	require.NoError(t, err)
+	assert.Equal(t, spruntime.StatusPhaseProgressing, obj.Status.Phase)
+	cond := apimeta.FindStatusCondition(obj.Status.Conditions, spruntime.ServiceProviderConditionReady)
+	require.NotNil(t, cond)
+	assert.Equal(t, conditionReasonError, cond.Reason)
+	assert.Contains(t, cond.Message, "does not support rbacMode")
+	assert.True(t, apierrors.IsNotFound(platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, &helmv2.HelmRelease{})))
+}
+
+func TestCreateOrUpdate_PlatformPlacement_MissingCredential(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		objects []client.Object
+	}{
+		{
+			name:    "secret not found",
+			objects: nil,
+		},
+		{
+			name: "secret missing kubeconfig key",
+			objects: []client.Object{
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: "mcp-access", Namespace: tenantNamespace},
+					Data:       map[string][]byte{"other": []byte("value")},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platformClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objects...).Build()
+			obj := &apiv1alpha1.Kro{
+				ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+				Spec:       apiv1alpha1.KroSpec{Version: testKroVersion},
+			}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: "0.10.0"}},
+				},
+			}
+			r := &KroReconciler{
+				PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+				PodNamespace:    "provider-ns",
+				Placement:       remoteplacement.PlacementPlatform,
+			}
+			_, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{
+				MCPAccessSecretKey: client.ObjectKey{Namespace: tenantNamespace, Name: "mcp-access"},
+			})
+			require.Error(t, err)
+			assert.Equal(t, spruntime.StatusPhaseProgressing, obj.Status.Phase)
+		})
+	}
+}
+
+func TestDelete_PlatformPlacement_CredentialRetention(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	// Step 1: HelmRelease has a finalizer so it stays present after Delete is requested.
+	// sp-kro-mcp-access MUST be retained while HelmRelease (or OCIRepository) still exists.
+	platformClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			&helmv2.HelmRelease{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       HelmReleaseName,
+					Namespace:  tenantNamespace,
+					Finalizers: []string{"finalizers.fluxcd.io"},
+				},
+			},
+			&sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
+			},
+			&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: RemoteCredentialName, Namespace: tenantNamespace},
+				Data:       map[string][]byte{"kubeconfig": []byte("kubeconfig-bytes")},
+			},
+		).
+		Build()
+
+	obj := &apiv1alpha1.Kro{ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace}}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		Placement:       remoteplacement.PlacementPlatform,
+	}
+	clusterCtx := clusteraccess.ClusterContext{MCPCluster: fakeMCPCluster(t, 0, nil)}
+
+	res, err := r.Delete(context.Background(), obj, &apiv1alpha1.ProviderConfig{}, clusterCtx)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+
+	// Credential MUST still exist while HelmRelease is terminating.
+	cred := &corev1.Secret{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, cred))
+	assert.True(t, cred.DeletionTimestamp.IsZero())
+
+	// Step 2: Remove finalizer from HelmRelease so it actually disappears.
+	hr := &helmv2.HelmRelease{}
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, hr))
+	hr.Finalizers = nil
+	require.NoError(t, platformClient.Update(context.Background(), hr))
+
+	// Now both HelmRelease and OCIRepository are gone, so sp-kro-mcp-access MUST be deleted.
+	res, err = r.Delete(context.Background(), obj, &apiv1alpha1.ProviderConfig{}, clusterCtx)
+	require.NoError(t, err)
+	assert.Zero(t, res.RequeueAfter)
+	assert.Nil(t, obj.Status.Resources)
+
+	err = platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, &corev1.Secret{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestDelete_PlatformPlacement_BlockedByResourceGraphDefinitions(t *testing.T) {
+	scheme := newTestScheme(t)
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	platformClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			&helmv2.HelmRelease{ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace}},
+			&sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: RemoteCredentialName, Namespace: tenantNamespace}},
+		).
+		Build()
+
+	obj := &apiv1alpha1.Kro{ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace}}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		Placement:       remoteplacement.PlacementPlatform,
+	}
+	clusterCtx := clusteraccess.ClusterContext{MCPCluster: fakeMCPCluster(t, 1, nil)}
+
+	res, err := r.Delete(context.Background(), obj, &apiv1alpha1.ProviderConfig{}, clusterCtx)
+	require.NoError(t, err)
+	assert.Equal(t, deletionBlockedRequeue, res.RequeueAfter)
+
+	// Everything remains intact while blocked by RGDs.
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: HelmReleaseName}, &helmv2.HelmRelease{}))
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: OCIRepositoryName}, &sourcev1.OCIRepository{}))
+	require.NoError(t, platformClient.Get(context.Background(), client.ObjectKey{Namespace: tenantNamespace, Name: RemoteCredentialName}, &corev1.Secret{}))
+}
+
+func TestDelete_PlatformPlacement_CredentialAlreadyGone(t *testing.T) {
+	scheme := newTestScheme(t)
+	platformClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	obj := &apiv1alpha1.Kro{ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace}}
+	r := &KroReconciler{
+		PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient),
+		Placement:       remoteplacement.PlacementPlatform,
+	}
+	clusterCtx := clusteraccess.ClusterContext{MCPCluster: fakeMCPCluster(t, 0, nil)}
+
+	res, err := r.Delete(context.Background(), obj, &apiv1alpha1.ProviderConfig{}, clusterCtx)
+	require.NoError(t, err)
+	assert.Zero(t, res.RequeueAfter)
+	assert.Nil(t, obj.Status.Resources)
 }
