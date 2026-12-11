@@ -89,7 +89,8 @@ type KroVersion struct {
 	HelmValues *apiextensionsv1.JSON `json:"helmValues,omitempty"`
 
 	// LockRBACMode pins the RBAC mode of this version, rejecting a Kro.Spec.RBACMode that differs.
-	// The pinned mode is `rbac.mode` from HelmValues, or unrestricted if HelmValues does not set it.
+	// The pinned mode is `rbac.mode` from HelmValues. If HelmValues does not set it, a new
+	// instance is pinned to aggregation and an existing instance to the mode it is installed with.
 	// +optional
 	LockRBACMode bool `json:"lockRBACMode,omitempty"`
 }

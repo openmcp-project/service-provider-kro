@@ -52,7 +52,8 @@ spec:
               rbacMode:
                 description: |-
                   RBACMode sets the `rbac.mode` Helm value of the kro chart. When unset, the
-                  value from the ProviderConfig's helmValues is used, falling back to unrestricted.
+                  value from the ProviderConfig's helmValues is used. If that is also unset, a new
+                  instance uses aggregation and an existing instance keeps the mode it is installed with.
                   The provider may lock the mode per version, in which case only that mode is accepted.
                 enum:
                 - unrestricted

@@ -69,8 +69,9 @@ const (
 	// ClusterRoles labeled `rbac.kro.run/aggregate-to-controller: "true"`.
 	RBACModeAggregation RBACMode = "aggregation"
 
-	// DefaultRBACMode is used when neither the Kro instance nor the ProviderConfig sets a mode.
-	DefaultRBACMode = RBACModeUnrestricted
+	// DefaultRBACMode is used for a new Kro instance when neither the instance nor the
+	// ProviderConfig sets a mode. An existing instance keeps the mode it is installed with.
+	DefaultRBACMode = RBACModeAggregation
 )
 
 // KroSpec defines the desired state of Kro
@@ -79,7 +80,8 @@ type KroSpec struct {
 	Version string `json:"version"`
 
 	// RBACMode sets the `rbac.mode` Helm value of the kro chart. When unset, the
-	// value from the ProviderConfig's helmValues is used, falling back to unrestricted.
+	// value from the ProviderConfig's helmValues is used. If that is also unset, a new
+	// instance uses aggregation and an existing instance keeps the mode it is installed with.
 	// The provider may lock the mode per version, in which case only that mode is accepted.
 	// +optional
 	RBACMode RBACMode `json:"rbacMode,omitempty"`
