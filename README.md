@@ -17,9 +17,10 @@ When a `Kro` resource is created on the onboarding cluster, the controller:
 
 ## FIPS 140-3
 
-The provider's release build enables FIPS support by default, using
-[Microsoft Go's `systemcrypto` backend and Garden Linux's FIPS OpenSSL provider](https://github.com/openmcp-project/build/pull/160).
-No separate FIPS image is required.
+The provider's release build enables FIPS support by default: the binary is static and built
+with `GOFIPS140=certified`, which links the CMVP-certified
+[Go Cryptographic Module](https://go.dev/doc/security/fips140) and turns FIPS mode on. The image
+is based on Garden Linux FIPS. No separate FIPS image is required.
 
 In the provider's startup logs, check `FIPS 140 verification started` for
 `fipsEnforcedByBuild="true"` and `fips140.Enabled=true`. FIPS builds exit with an error
@@ -28,6 +29,19 @@ if FIPS mode is disabled.
 This applies to **the provider, not the Kro controller it installs**. The selected
 Kro image, its configuration, and the host environment must be assessed separately;
 the provider's FIPS build does not make the workload or whole deployment FIPS compliant.
+
+## Signatures
+
+Released images and the OCM component version are signed keyless with
+[Sigstore](https://www.sigstore.dev/) by the workflow that publishes them, and each platform
+image carries its SBOMs as attestations. Verify an image with:
+
+```shell
+cosign verify \
+  --certificate-identity https://github.com/openmcp-project/service-provider-kro/.github/workflows/publish.yaml@refs/tags/<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/openmcp-project/images/service-provider-kro:<version>
+```
 
 ## API Reference
 
