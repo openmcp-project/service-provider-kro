@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/fluxcd/helm-controller/api v1.7.2
+	github.com/fluxcd/pkg/apis/kustomize v1.24.0
 	github.com/fluxcd/pkg/apis/meta v1.40.0
 	github.com/fluxcd/source-controller/api v1.10.2
 	github.com/openmcp-project/controller-utils v0.35.0
@@ -38,7 +39,6 @@ require (
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fluxcd/pkg/apis/acl v0.12.0 // indirect
-	github.com/fluxcd/pkg/apis/kustomize v1.24.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
@@ -128,7 +128,10 @@ require (
 	sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.36.0 // indirect
 	sigs.k8s.io/json v0.0.0-20260909141634-11ed52e25bc5 // indirect
 	sigs.k8s.io/kind v0.33.0 // indirect
+	sigs.k8s.io/multicluster-runtime v0.24.1 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
+
+replace github.com/openmcp-project/opencontrolplane-runtime => github.com/ifdotpy/opencontrolplane-runtime v1.3.2-0.20261210142029-0c0e9b55d3a1
