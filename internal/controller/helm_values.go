@@ -59,16 +59,17 @@ func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACM
 		return nil, "", fmt.Errorf("failed to fetch RBAC settings in values settings: %w", err)
 	}
 
-	configured, err := configuredRBACMode(rbac, requested == "" || locked, fallback)
-	if err != nil {
-		return nil, "", err
-	}
-	mode := configured
-	if requested != "" {
-		if locked && requested != configured {
-			return nil, "", fmt.Errorf("%w: requested %q, the provider config enforces %q", apiv1alpha1.ErrRBACModeLocked, requested, configured)
+	mode := requested
+	// The configured mode decides when nothing is requested, and a lock must compare against it.
+	if mode == "" || locked {
+		configured, err := configuredRBACMode(rbac, fallback)
+		if err != nil {
+			return nil, "", err
 		}
-		mode = requested
+		if mode != "" && mode != configured {
+			return nil, "", fmt.Errorf("%w: requested %q, the provider config enforces %q", apiv1alpha1.ErrRBACModeLocked, mode, configured)
+		}
+		mode = configured
 	}
 	rbac["mode"] = string(mode)
 	parsed["rbac"] = rbac
@@ -80,14 +81,11 @@ func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACM
 	return &apiextensionsv1.JSON{Raw: raw}, mode, nil
 }
 
-// configuredRBACMode returns `rbac.mode` from the ProviderConfig's values. If that is unset
-// and the mode is needed, it returns the result of fallback. Otherwise it returns "".
-func configuredRBACMode(rbac map[string]any, needed bool, fallback func() (apiv1alpha1.RBACMode, error)) (apiv1alpha1.RBACMode, error) {
+// configuredRBACMode returns `rbac.mode` from the ProviderConfig's values, or the result of
+// fallback if that is unset.
+func configuredRBACMode(rbac map[string]any, fallback func() (apiv1alpha1.RBACMode, error)) (apiv1alpha1.RBACMode, error) {
 	if m, ok := rbac["mode"].(string); ok && m != "" {
 		return apiv1alpha1.RBACMode(m), nil
-	}
-	if !needed {
-		return "", nil
 	}
 	return fallback()
 }
