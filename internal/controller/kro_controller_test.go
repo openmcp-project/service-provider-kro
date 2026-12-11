@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	"github.com/fluxcd/pkg/apis/meta"
@@ -55,6 +56,7 @@ const (
 func TestResourceStatus(t *testing.T) {
 	tests := []struct {
 		name       string
+		generation int64
 		conditions []metav1.Condition
 		wantPhase  apiv1alpha1.InstancePhase
 		wantMsg    string
@@ -112,11 +114,59 @@ func TestResourceStatus(t *testing.T) {
 			wantPhase: apiv1alpha1.Progressing,
 			wantMsg:   "",
 		},
+		{
+			name: "stalled carries stalled message",
+			conditions: []metav1.Condition{
+				{
+					Type:    meta.ReadyCondition,
+					Status:  metav1.ConditionFalse,
+					Message: "install failed",
+				},
+				{
+					Type:    meta.StalledCondition,
+					Status:  metav1.ConditionTrue,
+					Message: "install retries exhausted",
+				},
+			},
+			wantPhase: apiv1alpha1.Failed,
+			wantMsg:   "install retries exhausted",
+		},
+		{
+			name:       "ready of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{
+					Type:               meta.ReadyCondition,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+				},
+			},
+			wantPhase: apiv1alpha1.Progressing,
+			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+		},
+		{
+			name:       "stalled of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{
+					Type:               meta.ReadyCondition,
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 1,
+				},
+				{
+					Type:               meta.StalledCondition,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: 1,
+				},
+			},
+			wantPhase: apiv1alpha1.Progressing,
+			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			phase, msg := resourceStatus(tc.conditions)
+			phase, msg := resourceStatus(tc.generation, tc.conditions)
 			if phase != tc.wantPhase {
 				t.Errorf("phase: got %q, want %q", phase, tc.wantPhase)
 			}
@@ -220,6 +270,158 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, conditionReasonError, cond.Reason)
 	assert.Contains(t, cond.Message, `requested "unrestricted", the provider config enforces "aggregation"`)
+}
+
+func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
+	const (
+		currentRevision  = testKroVersion + "@sha256:current"
+		currentDigest    = "sha256:current"
+		previousRevision = "0.9.2@sha256:previous"
+		previousDigest   = "sha256:previous"
+	)
+	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
+	stalledConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed"},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
+	}
+	tests := []struct {
+		name             string
+		ociConditions    []metav1.Condition
+		ociRevision      string
+		hrConditions     []metav1.Condition
+		hrGeneration     int64
+		hrDigest         string
+		wantRequeueAfter time.Duration
+		wantPhase        string
+	}{
+		{
+			name:             "not ready requeues",
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "only OCIRepository ready requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "only HelmRelease ready requeues",
+			hrConditions:     readyConditions,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease ready for an older generation requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     readyConditions,
+			hrGeneration:     1,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease ready for the previous chart requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     readyConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:          "stalled HelmRelease doesn't requeue",
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions:  stalledConditions,
+			hrDigest:      currentDigest,
+			wantPhase:     spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "HelmRelease stalled on the previous chart requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:             "stalled HelmRelease while the OCIRepository is progressing requeues",
+			ociRevision:      previousRevision,
+			hrConditions:     stalledConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			// Mirror of the case above: a stalled source can't be cleared by a progressing HelmRelease
+			// waiting on it, so polling is futile. Surface the stall and stop requeuing.
+			name:          "stalled OCIRepository while the HelmRelease is progressing doesn't requeue",
+			ociConditions: stalledConditions,
+			wantPhase:     spruntime.StatusPhaseProgressing,
+		},
+		{
+			name:          "ready doesn't requeue",
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions:  readyConditions,
+			hrDigest:      currentDigest,
+			wantPhase:     spruntime.StatusPhaseReady,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, sourcev1.AddToScheme(scheme))
+			require.NoError(t, helmv2.AddToScheme(scheme))
+
+			tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+			require.NoError(t, err)
+			ociRepo := &sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
+				Status:     sourcev1.OCIRepositoryStatus{Conditions: tc.ociConditions},
+			}
+			if tc.ociRevision != "" {
+				ociRepo.Status.Artifact = &meta.Artifact{Revision: tc.ociRevision}
+			}
+			platformClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(
+					ociRepo,
+					&helmv2.HelmRelease{
+						ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace, Generation: tc.hrGeneration},
+						Status:     helmv2.HelmReleaseStatus{Conditions: tc.hrConditions, LastAttemptedRevisionDigest: tc.hrDigest},
+					},
+				).
+				Build()
+
+			obj := &apiv1alpha1.Kro{
+				ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+				Spec:       apiv1alpha1.KroSpec{Version: testKroVersion},
+			}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: testKroVersion}},
+				},
+			}
+			r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+
+			res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{MCPCluster: fakeMCPCluster(t, 0, nil)})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRequeueAfter, res.RequeueAfter)
+			assert.Equal(t, tc.wantPhase, obj.Status.Phase)
+		})
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	assert.Equal(t, "sha256:abc", artifactDigest("0.1.0@sha256:abc"))
+	assert.Equal(t, "sha256:abc", artifactDigest("sha256:abc"))
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
