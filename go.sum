@@ -149,10 +149,10 @@ github.com/openmcp-project/extensibility-utils v0.5.0 h1:TQ48THty0eo5RD/wq4D9W1m
 github.com/openmcp-project/extensibility-utils v0.5.0/go.mod h1:ujrFeS54aFmbL4ykzQXdeZRwZ66AtXrh3h+aeuWQC7A=
 github.com/openmcp-project/opencontrolplane-runtime v1.4.2 h1:wg+Mvp+6D0HSOGr9n2MprpLCkIDmWMPosIBHMBacTlw=
 github.com/openmcp-project/opencontrolplane-runtime v1.4.2/go.mod h1:qljeWi2NapDSp+bZsKPaWa+p2a497VmWTpAZJBugkUs=
-github.com/openmcp-project/openmcp-operator/api v1.4.6 h1:hcUsBrtLPyy+2ZhYFraoR9QzfEkXBJzaDMb/mDnn/qU=
-github.com/openmcp-project/openmcp-operator/api v1.4.6/go.mod h1:kVY8EWmIlfoTWK9ZO0CfYY3tPIqCB8FKSL6+R0WBDSo=
-github.com/openmcp-project/openmcp-operator/lib v1.4.6 h1:XfM+Eh0Cq+n/RHJe50n6t2Pbwak62CslvERfE1HWcd8=
-github.com/openmcp-project/openmcp-operator/lib v1.4.6/go.mod h1:5d4LJtqAn4Bg+SBWh4/t27lasl2GDzj0x2egwVxOqcA=
+github.com/openmcp-project/openmcp-operator/api v1.5.0 h1:Xe7VHXXBF/GQFQ706u1uIAdnuL21BHH1M++pHU9OGzY=
+github.com/openmcp-project/openmcp-operator/api v1.5.0/go.mod h1:kVY8EWmIlfoTWK9ZO0CfYY3tPIqCB8FKSL6+R0WBDSo=
+github.com/openmcp-project/openmcp-operator/lib v1.5.0 h1:jbc060LqLPxCTHLUb4xO+q1vcwOfmkF/EiqyENXwT64=
+github.com/openmcp-project/openmcp-operator/lib v1.5.0/go.mod h1:v9LPOpCeW8MErxfeEA06WS+j4GQxfbgiAJqfXBwpwuk=
 github.com/openmcp-project/openmcp-testing v1.5.0 h1:Ec+dv19MQbaMS1kqDGR2bv+QB1+C17kuh0zYRKXetzM=
 github.com/openmcp-project/openmcp-testing v1.5.0/go.mod h1:zZpGsbkRgzFjiYijcU4GxKbddTaqOs5EWeKxVWmHgYs=
 github.com/oras-project/oras-go/v3 v3.0.0 h1:Aq6hmOEGahuD2UrKrpw5V3oCyCKtCs6xf/MPFDJ3XGo=
