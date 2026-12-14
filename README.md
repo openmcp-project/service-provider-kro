@@ -111,6 +111,7 @@ spec:
         # - config.resourceGraphDefinitionConcurrentReconciles: parallel RGD reconcilers
         # - config.dynamicControllerConcurrentReconciles: parallel dynamic controller reconcilers
         # - config.logLevel: "info", "debug", etc.
+        # - config.featureGates: see "Enabling Kro Feature Gates" below
         rbac:
           mode: aggregation
         imagePullSecrets:
@@ -140,6 +141,58 @@ use different pull secrets, or have different Helm values.
 
 Deleting a `Kro` resource does not require its version to still be on offer. It does block upgrades and re-reconciles
 of instances still requesting it, so remove a version only once no instance references it.
+
+## Enabling Kro Feature Gates
+
+Kro feature gates are set per version through `config.featureGates` in the version's `helmValues`.
+Keys are the gate's name and the value is a boolean:
+
+```yaml
+apiVersion: kro.services.open-control-plane.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: kro
+spec:
+  versions:
+    - version: v0.9.3
+      chartVersion: "0.9.3"
+      helmValues:
+        config:
+          featureGates:
+            CELOmitFunction: true
+            InstanceConditionEvents: true
+```
+
+The chart maps these into `--feature-gates` argument. To check the result, run:
+
+```shell
+kubectl -n kro-system get deployments -o yaml | grep -A1 -- --feature-gates
+```
+
+_Note_: The gates apply to every `Kro` instance that requests this version. There is no per-tenant
+setting.
+
+_Note_: The available gates depend on the kro version, see
+[`pkg/features/features.go`](https://github.com/kubernetes-sigs/kro/blob/main/pkg/features/features.go)
+at the matching tag. Kro exits on startup if it is given a gate it does not know, so check the list
+before adding a gate to a version.
+
+_Note_: `ProviderConfig` can contain multiple same versions but with different helmValues. Therefore, if a
+cluster admin would like to offer with and without, they can configure it as a list:
+
+```yaml
+spec:
+  versions:
+    - version: v0.10.0-celomit-graph
+      chartVersion: "v0.10.0"
+      helmValues:
+        config:
+          featureGates:
+            CELOmitFunction: true
+            GraphKind: true
+    - version: v0.10.0-no-flags
+      chartVersion: "v0.10.0"
+```
 
 ## What is Kro
 
