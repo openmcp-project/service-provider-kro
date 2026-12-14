@@ -22,6 +22,7 @@ import (
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/kustomize"
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/openmcp-project/controller-utils/pkg/clusters"
@@ -40,6 +41,7 @@ import (
 
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/remoteplacement"
 
 	apiv1alpha1 "github.com/openmcp-project/service-provider-kro/api/v1alpha1"
 )
@@ -62,6 +64,13 @@ const (
 	// user's kro resources have been removed and deletion may proceed.
 	deletionBlockedRequeue = 10 * time.Second
 
+	// RemoteCredentialName is the managed copy of the MCP kubeconfig Secret on the platform cluster.
+	RemoteCredentialName = "sp-kro-mcp-access"
+	// remoteContainerName is the controller container name in the kro Deployment.
+	remoteContainerName = "kro"
+	// remoteDeploymentLabelSelector scopes the Kustomize Deployment patch to the kro controller Deployment.
+	remoteDeploymentLabelSelector = "app.kubernetes.io/name=kro,app.kubernetes.io/component=controller"
+
 	// conditionReasonError is the Ready condition reason used when a reconcile step fails.
 	conditionReasonError = "ReconcileError"
 )
@@ -77,6 +86,8 @@ type KroReconciler struct {
 	PlatformCluster *clusters.Cluster
 	// PodNamespace is the namespace where this controller is deployed in.
 	PodNamespace string
+	// Placement selects where the managed kro controller is installed (mcp or platform).
+	Placement remoteplacement.Placement
 }
 
 // CreateOrUpdate is called on every add or update event
@@ -108,6 +119,19 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	}
 	logRBACMode(ctx, svcobj, rbacMode)
 
+	if r.Placement.IsPlatform() && rbacMode == apiv1alpha1.RBACModeAggregation {
+		err := fmt.Errorf("%w: platform placement does not support rbacMode %q because chart RBAC manifests are stripped and the controller authenticates to the MCP with its access credential", ctrlerrors.ErrInvalidUserInput, rbacMode)
+		l.Info("unsupported rbac mode for platform placement", "rbacMode", rbacMode, "error", err.Error())
+		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
+		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
+	}
+
+	postRenderers, err := r.preparePlatformPlacement(ctx, tenantNamespace, clusterCtx)
+	if err != nil {
+		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
+		return ctrl.Result{}, err
+	}
+
 	if err := r.replicateChartPullSecret(ctx, version.ChartPullSecret, tenantNamespace); err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to replicate chart pull secret: %w", err)
@@ -118,11 +142,11 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile OCI Repository: %w", err)
 	}
-	if err := r.replicateMCPImagePullSecrets(ctx, clusterCtx.MCPCluster, version.HelmValues); err != nil {
+	if err := r.replicateImagePullSecrets(ctx, tenantNamespace, clusterCtx.MCPCluster, version.HelmValues); err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
-		return ctrl.Result{}, fmt.Errorf("failed to replicate MCP image pull secrets: %w", err)
+		return ctrl.Result{}, err
 	}
-	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, helmValues, clusterCtx)
+	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, helmValues, postRenderers, clusterCtx)
 	if err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile HelmRelease: %w", err)
@@ -194,32 +218,24 @@ func (r *KroReconciler) Delete(ctx context.Context, obj *apiv1alpha1.Kro, _ *api
 
 	obj.Status.Resources = managedResources(tenantNamespace, apiv1alpha1.Terminating)
 
-	objects := []client.Object{
-		&sourcev1.OCIRepository{
-			ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
-		},
-		&helmv2.HelmRelease{
-			ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
-		},
+	objectsStillExist, err := r.deleteFluxObjects(ctx, tenantNamespace)
+	if err != nil {
+		serviceprovider.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
+		return ctrl.Result{}, err
 	}
-
-	objectsStillExist := false
-	for _, managedObj := range objects {
-		if err := r.PlatformCluster.Client().Delete(ctx, managedObj); client.IgnoreNotFound(err) != nil {
-			serviceprovider.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
-			return ctrl.Result{}, fmt.Errorf("delete object failed: %w", err)
-		}
-		// Only a NotFound confirms the object is gone. A successful Get means it is still
-		// there, and any other error leaves us unsure, so re-check on the requeue.
-		if err := r.PlatformCluster.Client().Get(ctx, client.ObjectKeyFromObject(managedObj), managedObj); !apierrors.IsNotFound(err) {
-			objectsStillExist = true
-		}
-	}
-
 	if objectsStillExist {
-		return ctrl.Result{
-			RequeueAfter: time.Second * 10,
-		}, nil
+		return ctrl.Result{RequeueAfter: time.Second * 10}, nil
+	}
+
+	if r.Placement.IsPlatform() {
+		credStillExists, err := remoteplacement.DeleteCredential(ctx, r.PlatformCluster.Client(), tenantNamespace, RemoteCredentialName)
+		if err != nil {
+			serviceprovider.StatusTerminatingWithReason(obj, conditionReasonError, err.Error())
+			return ctrl.Result{}, err
+		}
+		if credStillExists {
+			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
+		}
 	}
 
 	obj.Status.Resources = nil
@@ -305,6 +321,9 @@ func resourceStatus(conditions []metav1.Condition) (apiv1alpha1.InstancePhase, s
 func (r *KroReconciler) replicateChartPullSecret(ctx context.Context, secretName, targetNamespace string) error {
 	if secretName == "" {
 		return nil
+	}
+	if r.Placement.IsPlatform() && secretName == RemoteCredentialName {
+		return fmt.Errorf("chart pull secret %q collides with reserved MCP credential secret name", secretName)
 	}
 	platformClient := r.PlatformCluster.Client()
 
@@ -402,8 +421,8 @@ func (r *KroReconciler) createOrUpdateOCIRepository(ctx context.Context, version
 	return managedObj, nil
 }
 
-func (r *KroReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
-	helmRelease, err := r.createHelmRelease(namespace, values, clusterCtx)
+func (r *KroReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, postRenderers []helmv2.PostRenderer, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+	helmRelease, err := r.createHelmRelease(namespace, values, postRenderers, clusterCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create helm release: %w", err)
 	}
@@ -447,44 +466,140 @@ func createOciRepository(version apiv1alpha1.KroVersion, namespace string) *sour
 	}
 }
 
-func (r *KroReconciler) createHelmRelease(namespace string, helmValues *apiextensionsv1.JSON, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+func (r *KroReconciler) deleteFluxObjects(ctx context.Context, tenantNamespace string) (bool, error) {
+	objects := []client.Object{
+		&helmv2.HelmRelease{
+			ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+		},
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{Name: OCIRepositoryName, Namespace: tenantNamespace},
+		},
+	}
+
+	objectsStillExist := false
+	for _, managedObj := range objects {
+		if err := r.PlatformCluster.Client().Delete(ctx, managedObj); client.IgnoreNotFound(err) != nil {
+			return false, fmt.Errorf("delete object failed: %w", err)
+		}
+		err := r.PlatformCluster.Client().Get(ctx, client.ObjectKeyFromObject(managedObj), managedObj)
+		if err == nil {
+			objectsStillExist = true
+		} else if !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("failed to check deletion status of %s: %w", managedObj.GetName(), err)
+		}
+	}
+	return objectsStillExist, nil
+}
+
+func (r *KroReconciler) preparePlatformPlacement(ctx context.Context, tenantNamespace string, clusterCtx clusteraccess.ClusterContext) ([]helmv2.PostRenderer, error) {
+	if !r.Placement.IsPlatform() {
+		return nil, nil
+	}
+	if err := remoteplacement.EnsureNamespace(ctx, r.PlatformCluster.Client(), tenantNamespace); err != nil {
+		return nil, err
+	}
+	credHash, err := remoteplacement.EnsureCredential(ctx, r.PlatformCluster.Client(), tenantNamespace, RemoteCredentialName, clusterCtx.MCPAccessSecretKey)
+	if err != nil {
+		return nil, err
+	}
+	specs, err := remoteplacement.PostRenderPatches(remoteplacement.DeploymentPatchOptions{
+		CredentialSecret:        RemoteCredentialName,
+		CredentialHash:          credHash,
+		ContainerName:           remoteContainerName,
+		DeploymentLabelSelector: remoteDeploymentLabelSelector,
+	})
+	if err != nil {
+		return nil, err
+	}
+	patches := make([]kustomize.Patch, 0, len(specs))
+	for _, s := range specs {
+		patches = append(patches, kustomize.Patch{
+			Target: &kustomize.Selector{
+				Kind:          s.TargetKind,
+				Name:          s.TargetName,
+				LabelSelector: s.TargetLabelSelector,
+			},
+			Patch: s.Patch,
+		})
+	}
+	return []helmv2.PostRenderer{{Kustomize: &helmv2.Kustomize{Patches: patches}}}, nil
+}
+
+func (r *KroReconciler) replicateImagePullSecrets(ctx context.Context, tenantNamespace string, mcpCluster *clusters.Cluster, values *apiextensionsv1.JSON) error {
+	if r.Placement.IsPlatform() {
+		helmValues, err := ExtractHelmValues(values)
+		if err != nil {
+			return err
+		}
+		names := make([]string, 0, len(helmValues.ImagePullSecrets))
+		for _, ref := range helmValues.ImagePullSecrets {
+			if ref.Name == RemoteCredentialName {
+				return fmt.Errorf("image pull secret %q collides with reserved MCP credential secret name", ref.Name)
+			}
+			names = append(names, ref.Name)
+		}
+		if err := remoteplacement.ReplicateImagePullSecrets(ctx, r.PlatformCluster.Client(), r.PodNamespace, tenantNamespace, names); err != nil {
+			return fmt.Errorf("failed to replicate platform image pull secrets: %w", err)
+		}
+		return nil
+	}
+	if err := r.replicateMCPImagePullSecrets(ctx, mcpCluster, values); err != nil {
+		return fmt.Errorf("failed to replicate MCP image pull secrets: %w", err)
+	}
+	return nil
+}
+
+func (r *KroReconciler) createHelmRelease(namespace string, helmValues *apiextensionsv1.JSON, postRenderers []helmv2.PostRenderer, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+	spec := helmv2.HelmReleaseSpec{
+		ReleaseName:      apiv1alpha1.DefaultReleaseName,
+		Interval:         metav1.Duration{Duration: time.Minute},
+		TargetNamespace:  KroSystemNamespace,
+		StorageNamespace: KroSystemNamespace,
+		Install: &helmv2.Install{
+			CRDs:            helmv2.Create,
+			CreateNamespace: true,
+			Remediation: &helmv2.InstallRemediation{
+				Retries: 3,
+			},
+		},
+		Upgrade: &helmv2.Upgrade{
+			CRDs:          helmv2.CreateReplace,
+			CleanupOnFail: true,
+			Remediation: &helmv2.UpgradeRemediation{
+				Retries:  3,
+				Strategy: new(helmv2.RollbackRemediationStrategy),
+			},
+		},
+		ChartRef: &helmv2.CrossNamespaceSourceReference{
+			Kind:      "OCIRepository",
+			Name:      OCIRepositoryName,
+			Namespace: namespace,
+		},
+		Values: helmValues,
+	}
+
+	if r.Placement.IsPlatform() {
+		spec.ReleaseName = fmt.Sprintf("%s-kro", namespace)
+		spec.TargetNamespace = namespace
+		spec.StorageNamespace = namespace
+		spec.Install.CRDs = helmv2.Skip
+		spec.Install.CreateNamespace = false
+		spec.Upgrade.CRDs = helmv2.Skip
+		spec.PostRenderers = postRenderers
+	} else {
+		spec.KubeConfig = &meta.KubeConfigReference{
+			SecretRef: &meta.SecretKeyReference{
+				Name: clusterCtx.MCPAccessSecretKey.Name,
+				Key:  remoteplacement.KubeconfigSecretKey,
+			},
+		}
+	}
+
 	return &helmv2.HelmRelease{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      HelmReleaseName,
 			Namespace: namespace,
 		},
-		Spec: helmv2.HelmReleaseSpec{
-			ReleaseName:      apiv1alpha1.DefaultReleaseName,
-			Interval:         metav1.Duration{Duration: time.Minute},
-			TargetNamespace:  KroSystemNamespace,
-			StorageNamespace: KroSystemNamespace,
-			Install: &helmv2.Install{
-				CRDs:            helmv2.Create,
-				CreateNamespace: true,
-				Remediation: &helmv2.InstallRemediation{
-					Retries: 3,
-				},
-			},
-			Upgrade: &helmv2.Upgrade{
-				CRDs:          helmv2.CreateReplace,
-				CleanupOnFail: true,
-				Remediation: &helmv2.UpgradeRemediation{
-					Retries:  3,
-					Strategy: new(helmv2.RollbackRemediationStrategy),
-				},
-			},
-			ChartRef: &helmv2.CrossNamespaceSourceReference{
-				Kind:      "OCIRepository",
-				Name:      OCIRepositoryName,
-				Namespace: namespace,
-			},
-			Values: helmValues,
-			KubeConfig: &meta.KubeConfigReference{
-				SecretRef: &meta.SecretKeyReference{
-					Name: clusterCtx.MCPAccessSecretKey.Name,
-					Key:  "kubeconfig",
-				},
-			},
-		},
+		Spec: spec,
 	}, nil
 }
