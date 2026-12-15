@@ -49,22 +49,23 @@ func ExtractHelmValues(values *apiextensionsv1.JSON) (*HelmValues, error) {
 
 // ResolveHelmValues returns the ProviderConfig's raw Helm values with `rbac.mode` set to the
 // effective mode, along with that mode. A requested mode overrides the ProviderConfig's, and
-// DefaultRBACMode is used when nothing is set. When locked, a requested mode differing from
-// the ProviderConfig's results in `ErrRBACModeLocked` error. All other values are preserved.
-func ResolveHelmValues(values *apiextensionsv1.JSON, requested apiv1alpha1.RBACMode, locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
+// defaultMode is used when nothing is set. When locked, a requested mode differing from the
+// ProviderConfig's, or from defaultMode if the ProviderConfig sets none, results in
+// `ErrRBACModeLocked` error. All other values are preserved.
+func ResolveHelmValues(values *apiextensionsv1.JSON, requested, defaultMode apiv1alpha1.RBACMode, locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
 	parsed, rbac, err := fetchRBACValue(values)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to fetch RBAC settings in values settings: %w", err)
 	}
 
-	configured := apiv1alpha1.DefaultRBACMode
+	configured, pinnedBy := defaultMode, "the version sets no rbac.mode, which pins this instance to its default"
 	if m, ok := rbac["mode"].(string); ok && m != "" {
-		configured = apiv1alpha1.RBACMode(m)
+		configured, pinnedBy = apiv1alpha1.RBACMode(m), "the provider config enforces"
 	}
 	mode := configured
 	if requested != "" {
 		if locked && requested != configured {
-			return nil, "", fmt.Errorf("%w: requested %q, the provider config enforces %q", apiv1alpha1.ErrRBACModeLocked, requested, configured)
+			return nil, "", fmt.Errorf("%w: requested %q, %s %q", apiv1alpha1.ErrRBACModeLocked, requested, pinnedBy, configured)
 		}
 		mode = requested
 	}

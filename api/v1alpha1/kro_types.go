@@ -70,7 +70,9 @@ const (
 	RBACModeAggregation RBACMode = "aggregation"
 
 	// DefaultRBACMode is used when neither the Kro instance nor the ProviderConfig sets a mode.
-	DefaultRBACMode = RBACModeUnrestricted
+	// An instance whose kro was installed while the default was unrestricted keeps
+	// unrestricted for a migration period that ends in a future release.
+	DefaultRBACMode = RBACModeAggregation
 )
 
 // KroSpec defines the desired state of Kro
@@ -79,7 +81,9 @@ type KroSpec struct {
 	Version string `json:"version"`
 
 	// RBACMode sets the `rbac.mode` Helm value of the kro chart. When unset, the
-	// value from the ProviderConfig's helmValues is used, falling back to unrestricted.
+	// value from the ProviderConfig's helmValues is used, falling back to aggregation.
+	// An instance whose kro was installed while the fallback was unrestricted keeps
+	// unrestricted for a migration period that ends in a future release.
 	// The provider may lock the mode per version, in which case only that mode is accepted.
 	// +optional
 	RBACMode RBACMode `json:"rbacMode,omitempty"`

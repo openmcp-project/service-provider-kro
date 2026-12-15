@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -203,12 +204,12 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 			Versions: []apiv1alpha1.KroVersion{{
 				Version:      testKroVersion,
 				ChartVersion: testKroVersion,
-				HelmValues:   &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"aggregation"}}`)},
+				HelmValues:   &apiextensionsv1.JSON{Raw: []byte(rbacAggregationValues)},
 				LockRBACMode: true,
 			}},
 		},
 	}
-	r := &KroReconciler{}
+	r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", fakePlatformClient(t))}
 
 	res, err := r.CreateOrUpdate(context.Background(), obj, pc, clusteraccess.ClusterContext{})
 	require.NoError(t, err)
@@ -220,6 +221,123 @@ func TestCreateOrUpdate_LockedRBACMode(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, conditionReasonError, cond.Reason)
 	assert.Contains(t, cond.Message, `requested "unrestricted", the provider config enforces "aggregation"`)
+}
+
+// TestCreateOrUpdate_DefaultRBACMode verifies that an instance without a requested or configured
+// rbac mode gets aggregation, unless its HelmRelease was created while the default was unrestricted.
+// Each case reconciles once per requested mode, so it also covers removing spec.rbacMode again.
+func TestCreateOrUpdate_DefaultRBACMode(t *testing.T) {
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+	helmReleaseKey := client.ObjectKey{Name: HelmReleaseName, Namespace: tenantNamespace}
+
+	tests := []struct {
+		name             string
+		installedEarlier bool
+		requested        []apiv1alpha1.RBACMode
+		wantModes        []apiv1alpha1.RBACMode
+		wantMarked       bool
+	}{
+		{
+			name:       "new instance defaults to aggregation",
+			requested:  []apiv1alpha1.RBACMode{""},
+			wantModes:  []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeAggregation},
+			wantMarked: true,
+		},
+		{
+			name:       "new instance returns to aggregation when the requested mode is removed",
+			requested:  []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeUnrestricted, ""},
+			wantModes:  []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeUnrestricted, apiv1alpha1.RBACModeAggregation},
+			wantMarked: true,
+		},
+		{
+			name:             "instance installed earlier keeps unrestricted",
+			installedEarlier: true,
+			requested:        []apiv1alpha1.RBACMode{"", ""},
+			wantModes:        []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeUnrestricted, apiv1alpha1.RBACModeUnrestricted},
+		},
+		{
+			name:             "instance installed earlier returns to unrestricted when the requested mode is removed",
+			installedEarlier: true,
+			requested:        []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeAggregation, ""},
+			wantModes:        []apiv1alpha1.RBACMode{apiv1alpha1.RBACModeAggregation, apiv1alpha1.RBACModeUnrestricted},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []client.Object
+			if tc.installedEarlier {
+				objs = append(objs, &helmv2.HelmRelease{
+					ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+					Spec:       helmv2.HelmReleaseSpec{Values: &apiextensionsv1.JSON{Raw: []byte(`{"rbac":{"mode":"unrestricted"}}`)}},
+				})
+			}
+			platformClient := fakePlatformClient(t, objs...)
+			r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{
+					Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: testKroVersion}},
+				},
+			}
+
+			for i, requested := range tc.requested {
+				obj := &apiv1alpha1.Kro{
+					ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+					Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: requested},
+				}
+				_, err := r.CreateOrUpdate(t.Context(), obj, pc, clusteraccess.ClusterContext{})
+				require.NoError(t, err)
+
+				helmRel := &helmv2.HelmRelease{}
+				require.NoError(t, platformClient.Get(t.Context(), helmReleaseKey, helmRel))
+				var values struct {
+					RBAC struct {
+						Mode apiv1alpha1.RBACMode `json:"mode"`
+					} `json:"rbac"`
+				}
+				require.NotNil(t, helmRel.Spec.Values)
+				require.NoError(t, json.Unmarshal(helmRel.Spec.Values.Raw, &values))
+				assert.Equal(t, tc.wantModes[i], values.RBAC.Mode, "reconcile %d", i)
+
+				_, marked := helmRel.Annotations[DefaultRBACModeAnnotation]
+				assert.Equal(t, tc.wantMarked, marked, "reconcile %d", i)
+			}
+		})
+	}
+}
+
+func TestCreateOrUpdate_DefaultRBACModeLookupFails(t *testing.T) {
+	platformClient := fake.NewClientBuilder().
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("boom")
+			},
+		}).
+		Build()
+	r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", platformClient)}
+	obj := &apiv1alpha1.Kro{
+		ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+		Spec:       apiv1alpha1.KroSpec{Version: testKroVersion},
+	}
+	pc := &apiv1alpha1.ProviderConfig{
+		Spec: apiv1alpha1.ProviderConfigSpec{
+			Versions: []apiv1alpha1.KroVersion{{Version: testKroVersion, ChartVersion: testKroVersion}},
+		},
+	}
+
+	_, err := r.CreateOrUpdate(t.Context(), obj, pc, clusteraccess.ClusterContext{})
+	require.ErrorContains(t, err, "failed to determine default rbac mode")
+	require.ErrorContains(t, err, "boom")
+}
+
+// fakePlatformClient builds a platform cluster client that knows the Flux kinds the controller manages.
+func fakePlatformClient(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, sourcev1.AddToScheme(scheme))
+	require.NoError(t, helmv2.AddToScheme(scheme))
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
