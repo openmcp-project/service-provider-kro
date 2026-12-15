@@ -283,12 +283,12 @@ func (r *KroReconciler) effectiveHelmValues(ctx context.Context, svcobj *apiv1al
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to determine default rbac mode: %w", err)
 	}
-	helmValues, rbacMode, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, defaultMode, version.LockRBACMode)
+	helmValues, rbacMode, defaulted, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, defaultMode, version.LockRBACMode)
 	if err != nil {
 		logf.FromContext(ctx).Info("failed to resolve helm values", "rbacMode", svcobj.Spec.RBACMode, "error", err.Error())
 		return nil, "", err
 	}
-	logRBACMode(ctx, svcobj, rbacMode)
+	logRBACMode(ctx, svcobj, rbacMode, defaulted)
 	return helmValues, defaultMode, nil
 }
 
@@ -311,17 +311,18 @@ func (r *KroReconciler) defaultRBACMode(ctx context.Context, namespace string) (
 	return apiv1alpha1.RBACModeUnrestricted, nil
 }
 
-// logRBACMode logs the effective rbac mode of a Kro instance, and a deprecation warning
-// while that mode is unrestricted.
-func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.RBACMode) {
+// logRBACMode logs the effective rbac mode of a Kro instance. It adds a deprecation warning when
+// the instance runs unrestricted through the default, which only an instance installed while the
+// default was unrestricted does. An unrestricted mode that is set explicitly is not warned about.
+func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.RBACMode, defaulted bool) {
 	l := logf.FromContext(ctx)
 	l.Info("resolved rbac mode", "rbacMode", mode)
-	if mode != apiv1alpha1.RBACModeUnrestricted {
+	if !defaulted || mode != apiv1alpha1.RBACModeUnrestricted {
 		return
 	}
-	l.Info("DEPRECATION: the default rbac mode is \"aggregation\"; instances installed while it was \"unrestricted\" keep "+
-		"\"unrestricted\" only until a future release. Update your RBAC so kro works in aggregation mode, "+
-		"or set spec.rbacMode to \"unrestricted\" to keep this mode",
+	l.Info("DEPRECATION: \"unrestricted\" as the default rbac mode is deprecated. This instance still uses it because its kro "+
+		"was installed before the default changed to \"aggregation\", and a future release switches it to \"aggregation\". "+
+		"Update your RBAC so kro works in aggregation mode, or set spec.rbacMode to \"unrestricted\" to keep this mode",
 		"name", svcobj.Name, "namespace", svcobj.Namespace)
 }
 

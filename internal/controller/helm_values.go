@@ -49,34 +49,35 @@ func ExtractHelmValues(values *apiextensionsv1.JSON) (*HelmValues, error) {
 
 // ResolveHelmValues returns the ProviderConfig's raw Helm values with `rbac.mode` set to the
 // effective mode, along with that mode. A requested mode overrides the ProviderConfig's, and
-// defaultMode is used when nothing is set. When locked, a requested mode differing from the
-// ProviderConfig's, or from defaultMode if the ProviderConfig sets none, results in
-// `ErrRBACModeLocked` error. All other values are preserved.
-func ResolveHelmValues(values *apiextensionsv1.JSON, requested, defaultMode apiv1alpha1.RBACMode, locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
+// defaultMode is used when nothing is set. The returned bool reports that case: the effective
+// mode is defaultMode because neither a requested nor a ProviderConfig mode is set. When locked,
+// a requested mode differing from the ProviderConfig's, or from defaultMode if the ProviderConfig
+// sets none, results in `ErrRBACModeLocked` error. All other values are preserved.
+func ResolveHelmValues(values *apiextensionsv1.JSON, requested, defaultMode apiv1alpha1.RBACMode, locked bool) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, bool, error) {
 	parsed, rbac, err := fetchRBACValue(values)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to fetch RBAC settings in values settings: %w", err)
+		return nil, "", false, fmt.Errorf("failed to fetch RBAC settings in values settings: %w", err)
 	}
 
-	configured, pinnedBy := defaultMode, "the version sets no rbac.mode, which pins this instance to its default"
+	configured, pinnedBy, defaulted := defaultMode, "the version sets no rbac.mode, which pins this instance to its default", true
 	if m, ok := rbac["mode"].(string); ok && m != "" {
-		configured, pinnedBy = apiv1alpha1.RBACMode(m), "the provider config enforces"
+		configured, pinnedBy, defaulted = apiv1alpha1.RBACMode(m), "the provider config enforces", false
 	}
 	mode := configured
 	if requested != "" {
 		if locked && requested != configured {
-			return nil, "", fmt.Errorf("%w: requested %q, %s %q", apiv1alpha1.ErrRBACModeLocked, requested, pinnedBy, configured)
+			return nil, "", false, fmt.Errorf("%w: requested %q, %s %q", apiv1alpha1.ErrRBACModeLocked, requested, pinnedBy, configured)
 		}
-		mode = requested
+		mode, defaulted = requested, false
 	}
 	rbac["mode"] = string(mode)
 	parsed["rbac"] = rbac
 
 	raw, err := json.Marshal(parsed)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to encode helm values: %w", err)
+		return nil, "", false, fmt.Errorf("failed to encode helm values: %w", err)
 	}
-	return &apiextensionsv1.JSON{Raw: raw}, mode, nil
+	return &apiextensionsv1.JSON{Raw: raw}, mode, defaulted, nil
 }
 
 // fetchRBACValue grabs the RBAC value from the parsed helm values and gives it back

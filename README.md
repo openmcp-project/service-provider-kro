@@ -73,12 +73,20 @@ progresses until the `Kro` resource or the `ProviderConfig` is corrected.
 _Note_: If the version sets `lockRBACMode` in the `ProviderConfig`, `spec.rbacMode` must be unset or match
 the locked mode. A differing mode is rejected the same way as an unknown version.
 
-_Note_: The default RBAC mode is `aggregation`. An instance whose kro was installed by a provider version
-that still defaulted to `unrestricted` keeps `unrestricted` as its default for a migration period. This
-exception will be removed in a future release. Until then, the controller logs a deprecation warning on
-every reconcile of an instance that runs with `unrestricted`. Update your RBAC so kro works in
-`aggregation` mode, or set `spec.rbacMode: unrestricted` to keep that mode. A `Kro` resource that is
-deleted and created again is a new instance and defaults to `aggregation`.
+_Note_: The default RBAC mode is `aggregation`. `unrestricted` as the default is deprecated: an instance
+whose kro was installed by a provider version that still defaulted to `unrestricted` keeps it as its
+default only for a migration period, and this exception will be removed in a future release. Until then,
+the controller logs a deprecation warning on every reconcile of an instance that runs `unrestricted`
+through this default. Update your RBAC so kro works in `aggregation` mode, or set
+`spec.rbacMode: unrestricted` to keep that mode. The mode itself stays supported, and an instance that
+sets it explicitly is not warned.
+
+_Note_: During the migration period, such an earlier instance returns to `unrestricted` whenever no mode
+is set. An `aggregation` that is set for it in `spec.rbacMode` or in `rbac.mode` of the `ProviderConfig`
+is therefore not redundant, and removing it widens the permissions of its kro controller again.
+
+_Note_: A `Kro` resource that is deleted and created again is a new instance and defaults to
+`aggregation`. The same holds for an instance whose `HelmRelease` is deleted on the platform cluster.
 
 _Note_: The name of the object _**MUST**_ match the name of your ControlPlane (`kubectl get controlplanes` on the onboarding cluster), and it must live in the same namespace. This
 ensures that only one installation can exist for a given cluster.
@@ -108,7 +116,8 @@ spec:
       helmValues:
         # See https://github.com/kubernetes-sigs/kro/blob/main/helm/values.yaml
         # for all available configuration options including:
-        # - rbac.mode: "aggregation" (default) or "unrestricted", see https://kro.run/docs/advanced/access-control.
+        # - rbac.mode: "aggregation" (default for new instances, see the notes above) or "unrestricted",
+        #   see https://kro.run/docs/advanced/access-control.
         #   Tenants may override it through Kro.spec.rbacMode unless lockRBACMode is set.
         # - deployment.resources: CPU/memory limits and requests
         # - config.resourceGraphDefinitionConcurrentReconciles: parallel RGD reconcilers

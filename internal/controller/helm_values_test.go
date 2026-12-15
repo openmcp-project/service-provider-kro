@@ -103,34 +103,38 @@ const rbacAggregationValues = `{"rbac":{"mode":"aggregation"}}`
 
 func TestResolveHelmValues(t *testing.T) {
 	tests := []struct {
-		name        string
-		input       *apiextensionsv1.JSON
-		requested   apiv1alpha1.RBACMode
-		defaultMode apiv1alpha1.RBACMode // DefaultRBACMode if empty
-		locked      bool
-		wantMode    apiv1alpha1.RBACMode
-		wantRaw     string
-		wantErr     bool
-		wantErrMsg  string
+		name          string
+		input         *apiextensionsv1.JSON
+		requested     apiv1alpha1.RBACMode
+		defaultMode   apiv1alpha1.RBACMode // DefaultRBACMode if empty
+		locked        bool
+		wantMode      apiv1alpha1.RBACMode
+		wantDefaulted bool // the mode comes from defaultMode, not from input or requested
+		wantRaw       string
+		wantErr       bool
+		wantErrMsg    string
 	}{
 		{
-			name:     "nil values fall back to default",
-			input:    nil,
-			wantMode: apiv1alpha1.RBACModeAggregation,
-			wantRaw:  rbacAggregationValues,
+			name:          "nil values fall back to default",
+			input:         nil,
+			wantMode:      apiv1alpha1.RBACModeAggregation,
+			wantDefaulted: true,
+			wantRaw:       rbacAggregationValues,
 		},
 		{
-			name:        "nil values fall back to the default of an instance installed earlier",
-			input:       nil,
-			defaultMode: apiv1alpha1.RBACModeUnrestricted,
-			wantMode:    apiv1alpha1.RBACModeUnrestricted,
-			wantRaw:     `{"rbac":{"mode":"unrestricted"}}`,
+			name:          "nil values fall back to the default of an instance installed earlier",
+			input:         nil,
+			defaultMode:   apiv1alpha1.RBACModeUnrestricted,
+			wantMode:      apiv1alpha1.RBACModeUnrestricted,
+			wantDefaulted: true,
+			wantRaw:       `{"rbac":{"mode":"unrestricted"}}`,
 		},
 		{
-			name:     "null values fall back to default",
-			input:    &apiextensionsv1.JSON{Raw: []byte(`null`)},
-			wantMode: apiv1alpha1.RBACModeAggregation,
-			wantRaw:  rbacAggregationValues,
+			name:          "null values fall back to default",
+			input:         &apiextensionsv1.JSON{Raw: []byte(`null`)},
+			wantMode:      apiv1alpha1.RBACModeAggregation,
+			wantDefaulted: true,
+			wantRaw:       rbacAggregationValues,
 		},
 		{
 			name:        "provider config mode wins over default",
@@ -154,10 +158,11 @@ func TestResolveHelmValues(t *testing.T) {
 			wantRaw:   `{"deployment":{"replicaCount":9007199254740993},"imagePullSecrets":[{"name":"a"}],"rbac":{"extra":true,"mode":"aggregation"}}`,
 		},
 		{
-			name:     "null rbac treated as unset",
-			input:    &apiextensionsv1.JSON{Raw: []byte(`{"rbac":null}`)},
-			wantMode: apiv1alpha1.RBACModeAggregation,
-			wantRaw:  rbacAggregationValues,
+			name:          "null rbac treated as unset",
+			input:         &apiextensionsv1.JSON{Raw: []byte(`{"rbac":null}`)},
+			wantMode:      apiv1alpha1.RBACModeAggregation,
+			wantDefaulted: true,
+			wantRaw:       rbacAggregationValues,
 		},
 		{
 			name:     "locked without request uses provider config mode",
@@ -225,7 +230,7 @@ func TestResolveHelmValues(t *testing.T) {
 			if defaultMode == "" {
 				defaultMode = apiv1alpha1.DefaultRBACMode
 			}
-			got, mode, err := ResolveHelmValues(tc.input, tc.requested, defaultMode, tc.locked)
+			got, mode, defaulted, err := ResolveHelmValues(tc.input, tc.requested, defaultMode, tc.locked)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -240,6 +245,9 @@ func TestResolveHelmValues(t *testing.T) {
 			}
 			if mode != tc.wantMode {
 				t.Errorf("mode: got %q, want %q", mode, tc.wantMode)
+			}
+			if defaulted != tc.wantDefaulted {
+				t.Errorf("defaulted: got %v, want %v", defaulted, tc.wantDefaulted)
 			}
 			if string(got.Raw) != tc.wantRaw {
 				t.Errorf("raw: got %s, want %s", got.Raw, tc.wantRaw)

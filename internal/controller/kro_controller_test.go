@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	spruntime "github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
 	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider/clusteraccess"
@@ -328,6 +331,80 @@ func TestCreateOrUpdate_DefaultRBACModeLookupFails(t *testing.T) {
 	_, err := r.CreateOrUpdate(t.Context(), obj, pc, clusteraccess.ClusterContext{})
 	require.ErrorContains(t, err, "failed to determine default rbac mode")
 	require.ErrorContains(t, err, "boom")
+}
+
+// TestCreateOrUpdate_DeprecationWarning verifies that the deprecation warning is logged only for an
+// instance that runs unrestricted through the default it was installed with. An instance that sets
+// unrestricted explicitly, or gets it from the ProviderConfig, is not warned about.
+func TestCreateOrUpdate_DeprecationWarning(t *testing.T) {
+	tenantNamespace, err := libutils.StableMCPNamespace(testKroName, testKroNamespace)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name             string
+		installedEarlier bool
+		requested        apiv1alpha1.RBACMode
+		helmValues       string
+		wantWarning      bool
+	}{
+		{
+			name:             "instance installed earlier without a mode",
+			installedEarlier: true,
+			wantWarning:      true,
+		},
+		{
+			name:             "instance installed earlier requests unrestricted",
+			installedEarlier: true,
+			requested:        apiv1alpha1.RBACModeUnrestricted,
+		},
+		{
+			name:             "instance installed earlier with unrestricted in the provider config",
+			installedEarlier: true,
+			helmValues:       `{"rbac":{"mode":"unrestricted"}}`,
+		},
+		{
+			name:      "new instance requests unrestricted",
+			requested: apiv1alpha1.RBACModeUnrestricted,
+		},
+		{
+			name: "new instance without a mode",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []client.Object
+			if tc.installedEarlier {
+				objs = append(objs, &helmv2.HelmRelease{
+					ObjectMeta: metav1.ObjectMeta{Name: HelmReleaseName, Namespace: tenantNamespace},
+				})
+			}
+			r := &KroReconciler{PlatformCluster: clusters.NewTestClusterFromClient("platform", fakePlatformClient(t, objs...))}
+			version := apiv1alpha1.KroVersion{Version: testKroVersion, ChartVersion: testKroVersion}
+			if tc.helmValues != "" {
+				version.HelmValues = &apiextensionsv1.JSON{Raw: []byte(tc.helmValues)}
+			}
+			pc := &apiv1alpha1.ProviderConfig{
+				Spec: apiv1alpha1.ProviderConfigSpec{Versions: []apiv1alpha1.KroVersion{version}},
+			}
+			obj := &apiv1alpha1.Kro{
+				ObjectMeta: metav1.ObjectMeta{Name: testKroName, Namespace: testKroNamespace},
+				Spec:       apiv1alpha1.KroSpec{Version: testKroVersion, RBACMode: tc.requested},
+			}
+
+			var logs bytes.Buffer
+			ctx := logf.IntoContext(t.Context(), zap.New(zap.WriteTo(&logs)))
+			_, err := r.CreateOrUpdate(ctx, obj, pc, clusteraccess.ClusterContext{})
+			require.NoError(t, err)
+
+			// The mode is always logged, which shows that the buffer receives the controller's log.
+			require.Contains(t, logs.String(), "resolved rbac mode")
+			if tc.wantWarning {
+				assert.Contains(t, logs.String(), "DEPRECATION")
+			} else {
+				assert.NotContains(t, logs.String(), "DEPRECATION")
+			}
+		})
+	}
 }
 
 // fakePlatformClient builds a platform cluster client that knows the Flux kinds the controller manages.
