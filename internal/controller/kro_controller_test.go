@@ -278,10 +278,17 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 		currentDigest    = "sha256:current"
 		previousRevision = "0.9.2@sha256:previous"
 		previousDigest   = "sha256:previous"
+		// A non-semver tag: helm-controller records the whole revision, not just its digest.
+		latestCurrentRevision  = "latest@sha256:current"
+		latestPreviousRevision = "latest@sha256:previous"
 	)
 	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "Succeeded"}}
 	stalledConditions := []metav1.Condition{
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed"},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
+	}
+	failedConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "boom"},
 		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
 	}
 	tests := []struct {
@@ -293,6 +300,7 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 		hrDigest         string
 		wantRequeueAfter time.Duration
 		wantPhase        string
+		wantHRMsg        string
 	}{
 		{
 			name:             "not ready requeues",
@@ -350,6 +358,14 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
+			// helm-controller can stall before recording any attempt (e.g. an invalid CEL expression).
+			name:          "HelmRelease stalled before any attempt doesn't requeue",
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions:  failedConditions,
+			wantPhase:     spruntime.StatusPhaseProgressing,
+		},
+		{
 			name:             "stalled HelmRelease while the OCIRepository is progressing requeues",
 			ociRevision:      previousRevision,
 			hrConditions:     stalledConditions,
@@ -365,12 +381,40 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			wantPhase:     spruntime.StatusPhaseProgressing,
 		},
 		{
+			// Flux's own failure message must survive while the verdict is discarded as the previous chart's.
+			name:             "HelmRelease failed on the previous chart keeps Flux's message",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     failedConditions,
+			hrDigest:         previousDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+			wantHRMsg:        "boom",
+		},
+		{
 			name:          "ready doesn't requeue",
 			ociConditions: readyConditions,
 			ociRevision:   currentRevision,
 			hrConditions:  readyConditions,
 			hrDigest:      currentDigest,
 			wantPhase:     spruntime.StatusPhaseReady,
+		},
+		{
+			name:          "ready on the current non-semver tag doesn't requeue",
+			ociConditions: readyConditions,
+			ociRevision:   latestCurrentRevision,
+			hrConditions:  readyConditions,
+			hrDigest:      latestCurrentRevision,
+			wantPhase:     spruntime.StatusPhaseReady,
+		},
+		{
+			name:             "HelmRelease ready for the previous non-semver tag requeues",
+			ociConditions:    readyConditions,
+			ociRevision:      latestCurrentRevision,
+			hrConditions:     readyConditions,
+			hrDigest:         latestPreviousRevision,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 	}
 	for _, tc := range tests {
@@ -415,6 +459,11 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantRequeueAfter, res.RequeueAfter)
 			assert.Equal(t, tc.wantPhase, obj.Status.Phase)
+			if tc.wantHRMsg != "" {
+				require.Len(t, obj.Status.Resources, 2)
+				assert.Equal(t, "HelmRelease", obj.Status.Resources[1].Kind)
+				assert.Contains(t, obj.Status.Resources[1].Message, tc.wantHRMsg)
+			}
 		})
 	}
 }
@@ -422,6 +471,25 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 func TestArtifactDigest(t *testing.T) {
 	assert.Equal(t, "sha256:abc", artifactDigest("0.1.0@sha256:abc"))
 	assert.Equal(t, "sha256:abc", artifactDigest("sha256:abc"))
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		lastAttempted string
+		revision      string
+		want          bool
+	}{
+		{lastAttempted: "sha256:a", revision: "3.0.0@sha256:a", want: true},
+		{lastAttempted: "latest@sha256:a", revision: "latest@sha256:a", want: true},
+		{lastAttempted: "sha256:a", revision: "sha256:a", want: true},
+		{lastAttempted: "sha256:b", revision: "latest@sha256:a", want: false},
+		{lastAttempted: "sha256:b", revision: "3.0.0@sha256:a", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.revision+" vs "+tc.lastAttempted, func(t *testing.T) {
+			assert.Equal(t, tc.want, attemptedArtifact(tc.lastAttempted, tc.revision))
+		})
+	}
 }
 
 func TestDelete_VersionRemovedFromProviderConfig(t *testing.T) {
