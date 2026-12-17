@@ -18,4 +18,4 @@ permissions:
 
 jobs:
   build_validate_test:
-    uses: openmcp-project/build/.github/workflows/ci.lib.yaml@789bea32e7539777bd0eb8fdee8d65d8b95c205c # main
+    uses: openmcp-project/build/.github/workflows/ci.lib.yaml@e316680ad774b847bf7da7df1962946f30d464c2 # main
