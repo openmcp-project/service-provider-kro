@@ -81,7 +81,7 @@ func TestServiceProvider(t *testing.T) {
 
 			return ctx
 		}).
-		Assess("verify the requested rbac mode reaches kro", func(ctx context.Context, t *testing.T, config *envconf.Config) context.Context {
+		Assess("verify a new instance defaults to the aggregation rbac mode", func(ctx context.Context, t *testing.T, config *envconf.Config) context.Context {
 			tenantNamespace, err := libutils.StableMCPNamespace(mcpName, "default")
 			if err != nil {
 				t.Errorf("failed to get tenant namespace: %v", err)

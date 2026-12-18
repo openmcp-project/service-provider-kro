@@ -51,6 +51,11 @@ const (
 	OCIRepositoryName = "kro-oci-repository"
 	// KroSystemNamespace is the default namespace on the target cluster to use to install the Kro controller into.
 	KroSystemNamespace = "kro-system"
+	// DefaultRBACModeAnnotation marks a HelmRelease whose Kro instance defaults to DefaultRBACMode.
+	// A HelmRelease without it was created while the default was unrestricted, and its instance
+	// keeps that default. It is only needed for the migration period: remove it together with the
+	// unrestricted fallback in defaultRBACMode once that period ends.
+	DefaultRBACModeAnnotation = "kro.services.open-control-plane.io/default-rbac-mode"
 
 	// kroAPIGroup is the API group under which kro serves its custom resources.
 	kroAPIGroup = "kro.run"
@@ -100,13 +105,11 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	}
 	l.Info("resolved requested version", "version", version.Version, "chartVersion", version.ChartVersion, "chartURL", version.GetChartURL())
 
-	helmValues, rbacMode, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, version.LockRBACMode)
+	helmValues, defaultMode, err := r.effectiveHelmValues(ctx, svcobj, version, tenantNamespace)
 	if err != nil {
-		l.Info("failed to resolve helm values", "rbacMode", svcobj.Spec.RBACMode, "error", err.Error())
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, ctrlerrors.IgnoreInvalidUserInput(err)
 	}
-	logRBACMode(ctx, svcobj, rbacMode)
 
 	if err := r.replicateChartPullSecret(ctx, version.ChartPullSecret, tenantNamespace); err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
@@ -122,7 +125,7 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to replicate MCP image pull secrets: %w", err)
 	}
-	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, helmValues, clusterCtx)
+	helmRel, err := r.createOrUpdateHelmRelease(ctx, tenantNamespace, helmValues, defaultMode, clusterCtx)
 	if err != nil {
 		serviceprovider.StatusProgressing(svcobj, conditionReasonError, err.Error())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile HelmRelease: %w", err)
@@ -273,16 +276,53 @@ func managedResources(tenantNamespace string, phase apiv1alpha1.InstancePhase) [
 	}
 }
 
-// logRBACMode logs the effective rbac mode of a Kro instance, and a deprecation warning
-// while that mode is unrestricted.
-func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.RBACMode) {
+// effectiveHelmValues returns the version's Helm values with the effective rbac mode of the Kro
+// instance applied, along with the default rbac mode of that instance.
+func (r *KroReconciler) effectiveHelmValues(ctx context.Context, svcobj *apiv1alpha1.Kro, version apiv1alpha1.KroVersion, namespace string) (*apiextensionsv1.JSON, apiv1alpha1.RBACMode, error) {
+	defaultMode, err := r.defaultRBACMode(ctx, namespace)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to determine default rbac mode: %w", err)
+	}
+	helmValues, rbacMode, defaulted, err := ResolveHelmValues(version.HelmValues, svcobj.Spec.RBACMode, defaultMode, version.LockRBACMode)
+	if err != nil {
+		logf.FromContext(ctx).Info("failed to resolve helm values", "rbacMode", svcobj.Spec.RBACMode, "error", err.Error())
+		return nil, "", err
+	}
+	logRBACMode(ctx, svcobj, rbacMode, defaulted)
+	return helmValues, defaultMode, nil
+}
+
+// defaultRBACMode returns the rbac mode a Kro instance uses when neither the instance nor the
+// ProviderConfig sets one. That is DefaultRBACMode, except for an instance whose HelmRelease was
+// created while the default was unrestricted: it keeps unrestricted for a migration period, so
+// that changing the default does not change the permissions of a running kro controller.
+func (r *KroReconciler) defaultRBACMode(ctx context.Context, namespace string) (apiv1alpha1.RBACMode, error) {
+	helmRel := &helmv2.HelmRelease{}
+	err := r.PlatformCluster.Client().Get(ctx, client.ObjectKey{Name: HelmReleaseName, Namespace: namespace}, helmRel)
+	if apierrors.IsNotFound(err) {
+		return apiv1alpha1.DefaultRBACMode, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to get HelmRelease: %w", err)
+	}
+	if helmRel.Annotations[DefaultRBACModeAnnotation] == string(apiv1alpha1.DefaultRBACMode) {
+		return apiv1alpha1.DefaultRBACMode, nil
+	}
+	return apiv1alpha1.RBACModeUnrestricted, nil
+}
+
+// logRBACMode logs the effective rbac mode of a Kro instance. It adds a deprecation warning when
+// the instance runs unrestricted through the default, which only an instance installed while the
+// default was unrestricted does. An unrestricted mode that is set explicitly is not warned about.
+func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.RBACMode, defaulted bool) {
 	l := logf.FromContext(ctx)
 	l.Info("resolved rbac mode", "rbacMode", mode)
-	if mode != apiv1alpha1.RBACModeUnrestricted {
+	if !defaulted || mode != apiv1alpha1.RBACModeUnrestricted {
 		return
 	}
-	l.Info("DEPRECATION: rbac mode default value \"unrestricted\" is deprecated and it will change to \"aggregation\" in a future release; "+
-		"update your RBAC so kro works in aggregation mode, then set rbac.mode to \"aggregation\" in the ProviderConfig helmValues",
+	l.Info("DEPRECATION: \"unrestricted\" as the default rbac mode is deprecated. This instance still uses it because its kro "+
+		"was installed before the default changed to \"aggregation\", and a future release switches it to \"aggregation\". "+
+		"Update your RBAC so kro works in aggregation mode, or set spec.rbacMode to \"unrestricted\" to keep this mode",
 		"name", svcobj.Name, "namespace", svcobj.Namespace)
 }
 
@@ -402,7 +442,7 @@ func (r *KroReconciler) createOrUpdateOCIRepository(ctx context.Context, version
 	return managedObj, nil
 }
 
-func (r *KroReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
+func (r *KroReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace string, values *apiextensionsv1.JSON, defaultMode apiv1alpha1.RBACMode, clusterCtx clusteraccess.ClusterContext) (*helmv2.HelmRelease, error) {
 	helmRelease, err := r.createHelmRelease(namespace, values, clusterCtx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create helm release: %w", err)
@@ -416,6 +456,10 @@ func (r *KroReconciler) createOrUpdateHelmRelease(ctx context.Context, namespace
 	l := logf.FromContext(ctx)
 	l.Info("creating Helm Release", "object", managedObj)
 	if _, err := ctrl.CreateOrUpdate(ctx, r.PlatformCluster.Client(), managedObj, func() error {
+		// A release created while the default was unrestricted is never marked, see defaultRBACMode.
+		if defaultMode == apiv1alpha1.DefaultRBACMode {
+			metav1.SetMetaDataAnnotation(&managedObj.ObjectMeta, DefaultRBACModeAnnotation, string(defaultMode))
+		}
 		managedObj.Spec = helmRelease.Spec
 		return nil
 	}); err != nil {

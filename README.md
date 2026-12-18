@@ -10,7 +10,7 @@ An [OpenControlPlane](https://github.com/openmcp-project) Service Provider that 
 When a `Kro` resource is created on the onboarding cluster, the controller:
 
 1. Resolves `spec.version` from the `Kro` resource against `spec.versions` in the `ProviderConfig`, which yields the chart URL, chart version, pull secret, and Helm values for that version
-2. Resolves the effective `rbac.mode` of the kro chart from `spec.rbacMode`, the version's Helm values, and the `unrestricted` default, in that order
+2. Resolves the effective `rbac.mode` of the kro chart from `spec.rbacMode`, the version's Helm values, and the `aggregation` default, in that order
 3. Replicates the version's chart pull secret into the tenant namespace and wires it into the `OCIRepository`
 4. Creates a Flux `OCIRepository` pointing at the resolved chart URL and chart version
 5. Creates a Flux `HelmRelease` that deploys the chart into `kro-system` on the workload cluster via a kubeconfig reference
@@ -63,7 +63,7 @@ spec:
 | Field           | Type     | Required | Description                                                                                                                                                                                         |
 |-----------------|----------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `spec.version`  | `string` | yes      | The version to install. Must be one of the versions offered by `spec.versions` in the `ProviderConfig`                                                                                              |
-| `spec.rbacMode` | `string` | no       | The kro [RBAC mode](https://kro.run/docs/advanced/access-control), `unrestricted` or `aggregation`. When unset, `rbac.mode` from the version's `helmValues` is used, falling back to `unrestricted` |
+| `spec.rbacMode` | `string` | no       | The kro [RBAC mode](https://kro.run/docs/advanced/access-control), `unrestricted` or `aggregation`. When unset, `rbac.mode` from the version's `helmValues` is used, falling back to `aggregation`  |
 
 _Note_: Any version a tenant may request has to be defined in the `ProviderConfig`. Requesting a
 version that is not on offer leaves the resource in phase `Progressing` with the `Ready` condition
@@ -73,9 +73,20 @@ progresses until the `Kro` resource or the `ProviderConfig` is corrected.
 _Note_: If the version sets `lockRBACMode` in the `ProviderConfig`, `spec.rbacMode` must be unset or match
 the locked mode. A differing mode is rejected the same way as an unknown version.
 
-_Note_: The `unrestricted` RBAC mode is deprecated. The default will change to `aggregation` in a future
-release. While an instance runs with `unrestricted`, the controller logs a deprecation warning on every
-reconcile. Update your RBAC so kro works in `aggregation` mode before the default changes.
+_Note_: The default RBAC mode is `aggregation`. `unrestricted` as the default is deprecated: an instance
+whose kro was installed by a provider version that still defaulted to `unrestricted` keeps it as its
+default only for a migration period, and this exception will be removed in a future release. Until then,
+the controller logs a deprecation warning on every reconcile of an instance that runs `unrestricted`
+through this default. Update your RBAC so kro works in `aggregation` mode, or set
+`spec.rbacMode: unrestricted` to keep that mode. The mode itself stays supported, and an instance that
+sets it explicitly is not warned.
+
+_Note_: During the migration period, such an earlier instance returns to `unrestricted` whenever no mode
+is set. An `aggregation` that is set for it in `spec.rbacMode` or in `rbac.mode` of the `ProviderConfig`
+is therefore not redundant, and removing it widens the permissions of its kro controller again.
+
+_Note_: A `Kro` resource that is deleted and created again is a new instance and defaults to
+`aggregation`. The same holds for an instance whose `HelmRelease` is deleted on the platform cluster.
 
 _Note_: The name of the object _**MUST**_ match the name of your ControlPlane (`kubectl get controlplanes` on the onboarding cluster), and it must live in the same namespace. This
 ensures that only one installation can exist for a given cluster.
@@ -105,7 +116,8 @@ spec:
       helmValues:
         # See https://github.com/kubernetes-sigs/kro/blob/main/helm/values.yaml
         # for all available configuration options including:
-        # - rbac.mode: "unrestricted" (default) or "aggregation", see https://kro.run/docs/advanced/access-control.
+        # - rbac.mode: "aggregation" (default for new instances, see the notes above) or "unrestricted",
+        #   see https://kro.run/docs/advanced/access-control.
         #   Tenants may override it through Kro.spec.rbacMode unless lockRBACMode is set.
         # - deployment.resources: CPU/memory limits and requests
         # - config.resourceGraphDefinitionConcurrentReconciles: parallel RGD reconcilers
@@ -134,7 +146,7 @@ A version item is defined as follows:
 | `chartURL`        | `string` | no       | `oci://registry.k8s.io/kro/charts/kro` | OCI URL of the Helm chart (`oci://` prefix is added automatically if missing)                                                                                                         |
 | `chartPullSecret` | `string` | no       | —                                      | Name of a secret in the controller's namespace to replicate into the tenant namespace and set as `secretRef` on the `OCIRepository`. Must be of type `kubernetes.io/dockerconfigjson` |
 | `helmValues`      | `object` | no       | —                                      | Arbitrary Helm values passed directly to the HelmRelease. Secrets under `imagePullSecrets` are replicated into the kro namespace on the control plane                                 |
-| `lockRBACMode`    | `bool`   | no       | `false`                                | Pins the RBAC mode to `rbac.mode` from `helmValues`, or `unrestricted` if that is unset. A `Kro` requesting a different `spec.rbacMode` is rejected                                   |
+| `lockRBACMode`    | `bool`   | no       | `false`                                | Pins the RBAC mode to `rbac.mode` from `helmValues`. If that is unset, each instance is pinned to its default mode, so set `rbac.mode` when locking a version. A `Kro` requesting a different `spec.rbacMode` is rejected |
 
 Because every artifact is declared per version, two versions can point at different registries,
 use different pull secrets, or have different Helm values.
