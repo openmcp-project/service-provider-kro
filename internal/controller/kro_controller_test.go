@@ -55,17 +55,19 @@ const (
 
 func TestResourceStatus(t *testing.T) {
 	tests := []struct {
-		name       string
-		generation int64
-		conditions []metav1.Condition
-		wantPhase  apiv1alpha1.InstancePhase
-		wantMsg    string
+		name        string
+		generation  int64
+		conditions  []metav1.Condition
+		wantPhase   apiv1alpha1.InstancePhase
+		wantMsg     string
+		wantWorking bool
 	}{
 		{
-			name:       "no conditions",
-			conditions: nil,
-			wantPhase:  apiv1alpha1.Progressing,
-			wantMsg:    "",
+			name:        "no conditions",
+			conditions:  nil,
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "",
+			wantWorking: true,
 		},
 		{
 			name: "ready true",
@@ -80,16 +82,70 @@ func TestResourceStatus(t *testing.T) {
 			wantMsg:   "",
 		},
 		{
-			name: "ready false carries message",
+			// helm-controller's end state after a prerequisite failure: it marks Reconciling at the start of
+			// the reconcile and doesn't remove it when it fails.
+			name: "helm-controller failure keeps reconciling but is not working",
 			conditions: []metav1.Condition{
 				{
 					Type:    meta.ReadyCondition,
 					Status:  metav1.ConditionFalse,
-					Message: "install retries exhausted",
+					Reason:  "ValuesError",
+					Message: "could not resolve values",
+				},
+				{
+					Type:    meta.ReconcilingCondition,
+					Status:  metav1.ConditionTrue,
+					Reason:  meta.ProgressingReason,
+					Message: "Fulfilling prerequisites",
 				},
 			},
-			wantPhase: apiv1alpha1.Progressing,
-			wantMsg:   "install retries exhausted",
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "could not resolve values",
+			wantWorking: false,
+		},
+		{
+			// source-controller's end state after a failed fetch: Reconciling stays, reason ProgressingWithRetry.
+			name: "source-controller fetch failure keeps reconciling but is not working",
+			conditions: []metav1.Condition{
+				{
+					Type:    meta.ReadyCondition,
+					Status:  metav1.ConditionFalse,
+					Reason:  sourcev1.ReadOperationFailedReason,
+					Message: "tag not found",
+				},
+				{
+					Type:   sourcev1.FetchFailedCondition,
+					Status: metav1.ConditionTrue,
+					Reason: sourcev1.ReadOperationFailedReason,
+				},
+				{
+					Type:   meta.ReconcilingCondition,
+					Status: metav1.ConditionTrue,
+					Reason: meta.ProgressingWithRetryReason,
+				},
+			},
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "tag not found",
+			wantWorking: false,
+		},
+		{
+			name: "ready unknown while an action runs is working",
+			conditions: []metav1.Condition{
+				{
+					Type:    meta.ReadyCondition,
+					Status:  metav1.ConditionUnknown,
+					Reason:  meta.ProgressingReason,
+					Message: "Running 'upgrade' action",
+				},
+				{
+					Type:   meta.ReconcilingCondition,
+					Status: metav1.ConditionTrue,
+					Reason: meta.ProgressingReason,
+				},
+			},
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Running 'upgrade' action",
+			wantWorking: true,
 		},
 		{
 			name: "ready unknown carries message",
@@ -100,8 +156,9 @@ func TestResourceStatus(t *testing.T) {
 					Message: "reconciliation in progress",
 				},
 			},
-			wantPhase: apiv1alpha1.Progressing,
-			wantMsg:   "reconciliation in progress",
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "reconciliation in progress",
+			wantWorking: true,
 		},
 		{
 			name: "ready missing among other conditions",
@@ -111,8 +168,9 @@ func TestResourceStatus(t *testing.T) {
 					Status: metav1.ConditionFalse,
 				},
 			},
-			wantPhase: apiv1alpha1.Progressing,
-			wantMsg:   "",
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "",
+			wantWorking: true,
 		},
 		{
 			name: "stalled carries stalled message",
@@ -141,8 +199,9 @@ func TestResourceStatus(t *testing.T) {
 					ObservedGeneration: 1,
 				},
 			},
-			wantPhase: apiv1alpha1.Progressing,
-			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to reconcile the latest changes",
+			wantWorking: true,
 		},
 		{
 			name:       "stalled of an older generation",
@@ -159,19 +218,23 @@ func TestResourceStatus(t *testing.T) {
 					ObservedGeneration: 1,
 				},
 			},
-			wantPhase: apiv1alpha1.Progressing,
-			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to reconcile the latest changes",
+			wantWorking: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			phase, msg := resourceStatus(tc.generation, tc.conditions)
+			phase, msg, working := resourceStatus(tc.generation, tc.conditions)
 			if phase != tc.wantPhase {
 				t.Errorf("phase: got %q, want %q", phase, tc.wantPhase)
 			}
 			if msg != tc.wantMsg {
 				t.Errorf("message: got %q, want %q", msg, tc.wantMsg)
+			}
+			if working != tc.wantWorking {
+				t.Errorf("working: got %v, want %v", working, tc.wantWorking)
 			}
 		})
 	}
@@ -291,6 +354,28 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "boom"},
 		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Reason: "RetriesExceeded"},
 	}
+	// The condition sets below are what Flux leaves on the objects. A failure without stalling keeps
+	// Reconciling=True; only Ready tells busy (Unknown) from failed (False).
+	// helm-controller after an install failure with retries left.
+	hrFailedConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "InstallFailed", Message: "boom"},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+	}
+	// helm-controller while it runs an upgrade.
+	hrBusyConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: "Running 'upgrade' action"},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason},
+	}
+	// source-controller after a failed fetch of a missing tag, and helm-controller waiting for that source.
+	ociFetchFailedConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: sourcev1.ReadOperationFailedReason, Message: "tag not found"},
+		{Type: sourcev1.FetchFailedCondition, Status: metav1.ConditionTrue, Reason: sourcev1.ReadOperationFailedReason},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingWithRetryReason},
+	}
+	hrSourceNotReadyConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "SourceNotReady", Message: "source not ready"},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: "Fulfilling prerequisites"},
+	}
 	tests := []struct {
 		name             string
 		ociConditions    []metav1.Condition
@@ -390,6 +475,49 @@ func TestCreateOrUpdate_RequeuesWhileProgressing(t *testing.T) {
 			wantRequeueAfter: progressCheckInterval,
 			wantPhase:        spruntime.StatusPhaseProgressing,
 			wantHRMsg:        "boom",
+		},
+		{
+			// helm-controller deletes Stalled when it reconciles the new artifact, so a values error on the
+			// new chart, raised before the digest is recorded, is a failure and backs off.
+			name:          "HelmRelease values error before recording the current chart backs off",
+			ociConditions: readyConditions,
+			ociRevision:   currentRevision,
+			hrConditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: "ValuesError", Message: "could not resolve values"},
+				{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: "Fulfilling prerequisites"},
+			},
+			hrDigest:         previousDigest,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+			wantHRMsg:        "could not resolve values",
+		},
+		{
+			// Flux failed the current chart without stalling; polling every 10s won't fix it, so back off.
+			name:             "HelmRelease failed on the current chart without stalling backs off",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     hrFailedConditions,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+			wantHRMsg:        "boom",
+		},
+		{
+			name:             "HelmRelease upgrading the current chart requeues fast",
+			ociConditions:    readyConditions,
+			ociRevision:      currentRevision,
+			hrConditions:     hrBusyConditions,
+			hrDigest:         currentDigest,
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
+		},
+		{
+			// A typo'd chart version: the OCIRepository can't fetch the tag and the HelmRelease waits for it.
+			name:             "missing chart tag backs off",
+			ociConditions:    ociFetchFailedConditions,
+			hrConditions:     hrSourceNotReadyConditions,
+			wantRequeueAfter: failedCheckInterval,
+			wantPhase:        spruntime.StatusPhaseProgressing,
 		},
 		{
 			name:          "ready doesn't requeue",
