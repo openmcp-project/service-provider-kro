@@ -12,6 +12,6 @@ jobs:
     permissions:
       contents: write # action-gh-release creates the GitHub release with GITHUB_TOKEN
       pull-requests: read # the changelog step reads merged PRs (gh pr view)
-    uses: openmcp-project/build/.github/workflows/release.lib.yaml@e316680ad774b847bf7da7df1962946f30d464c2 # main
+    uses: openmcp-project/build/.github/workflows/release.lib.yaml@b293482a0628714afedc4a8fb34d1321b56cc4c5 # main
     secrets:
       app_private_key: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}

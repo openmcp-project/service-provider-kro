@@ -11,6 +11,6 @@ jobs:
   generate:
     permissions:
       contents: write # requested by the called workflow; it commits with the App token
-    uses: openmcp-project/build/.github/workflows/renovate-generate.lib.yaml@e316680ad774b847bf7da7df1962946f30d464c2 # main
+    uses: openmcp-project/build/.github/workflows/renovate-generate.lib.yaml@b293482a0628714afedc4a8fb34d1321b56cc4c5 # main
     secrets:
       app_private_key: ${{ secrets.OPENCONTROLPLANE_CI_PEM_FILE }}
