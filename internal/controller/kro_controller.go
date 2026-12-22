@@ -62,10 +62,15 @@ const (
 	// deletionBlockedRequeue is how long to wait before re-checking whether the
 	// user's kro resources have been removed and deletion may proceed.
 	deletionBlockedRequeue = 10 * time.Second
-	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
-	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
-	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	// progressCheckInterval is how long to wait before checking the managed resources again while Flux is
+	// still working on them. Status changes of the managed resources don't trigger a reconcile. The runtime's
+	// own requeue is ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
 	progressCheckInterval = 10 * time.Second
+	// failedCheckInterval replaces progressCheckInterval once every not-ready managed resource has failed on its
+	// current generation without stalling (Ready=False), e.g. a missing chart tag or a pull-secret error. Flux
+	// keeps retrying those with backoff but can't fix them by itself, so polling every 10s only adds load.
+	// 30s mirrors helm-controller's --requeue-dependency.
+	failedCheckInterval = 30 * time.Second
 
 	// conditionReasonError is the Ready condition reason used when a reconcile step fails.
 	conditionReasonError = "ReconcileError"
@@ -135,8 +140,8 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 
 	l.Info("Done reconciling Kro resource", "name", svcobj.Name)
 
-	ociPhase, ociMsg := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
-	hrPhase, hrMsg := helmReleaseStatus(helmRel, ociRepo)
+	ociPhase, ociMsg, ociWorking := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
+	hrPhase, hrMsg, hrWorking := helmReleaseStatus(helmRel, ociRepo)
 	svcobj.Status.Resources = []apiv1alpha1.ManagedResource{
 		{
 			TypedObjectReference: corev1.TypedObjectReference{
@@ -162,12 +167,13 @@ func (r *KroReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 		},
 	}
 
-	return readinessResult(svcobj, ociPhase, hrPhase), nil
+	return readinessResult(svcobj, ociPhase, hrPhase, ociWorking || hrWorking), nil
 }
 
 // readinessResult sets the status of the Kro object from the phases of its managed resources
-// and returns when to check them again.
-func readinessResult(svcobj *apiv1alpha1.Kro, ociPhase, hrPhase apiv1alpha1.InstancePhase) ctrl.Result {
+// and returns when to check them again. working reports whether Flux is still busy with any not-ready
+// resource, as opposed to all of them having failed on their current generation.
+func readinessResult(svcobj *apiv1alpha1.Kro, ociPhase, hrPhase apiv1alpha1.InstancePhase, working bool) ctrl.Result {
 	switch {
 	case ociPhase == apiv1alpha1.Ready && hrPhase == apiv1alpha1.Ready:
 		serviceprovider.StatusReady(svcobj)
@@ -182,7 +188,12 @@ func readinessResult(svcobj *apiv1alpha1.Kro, ociPhase, hrPhase apiv1alpha1.Inst
 		// A resource that is still progressing can clear the other one's failure, e.g. a new chart
 		// version from the OCIRepository makes helm-controller retry a stalled HelmRelease.
 		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
+		// Poll quickly only while Flux is busy with the current generation. A resource that failed
+		// without stalling waits for a fix or for Flux's next retry, so back off.
+		if working {
+			return ctrl.Result{RequeueAfter: progressCheckInterval}
+		}
+		return ctrl.Result{RequeueAfter: failedCheckInterval}
 	default:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the Kro object
 		// triggers a reconcile; otherwise the runtime's default requeue checks again.
@@ -311,26 +322,32 @@ func logRBACMode(ctx context.Context, svcobj *apiv1alpha1.Kro, mode apiv1alpha1.
 		"name", svcobj.Name, "namespace", svcobj.Namespace)
 }
 
-// resourceStatus maps a Flux resource's conditions to an InstancePhase.
-// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
-// current generation, it belongs to an older spec, so the resource is Progressing. Otherwise it returns
-// Ready with an empty message when ready, Failed with the Stalled condition's message when Flux has
-// stopped retrying, and Progressing with the Ready condition's message in all other cases.
-func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string) {
+// resourceStatus maps a Flux resource's conditions to an InstancePhase, a message, and whether Flux is
+// still actively working on the current generation. Flux stamps the generation it reconciled on each
+// condition; until the Ready condition carries the current generation it belongs to an older spec, so the
+// resource is Progressing. Otherwise it returns Ready (empty message) when ready, Failed with the Stalled
+// condition's message when Flux has stopped retrying, and Progressing with the Ready condition's message in
+// all other cases. working is true while Flux hasn't reached a verdict on the current generation: no Ready
+// condition, a stale observedGeneration, or Ready=Unknown (helm-controller and source-controller set Unknown
+// while they run an action). Ready=False for the current generation is a failure, so readinessResult backs
+// off for it.
+func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string, bool) {
 	ready := apimeta.FindStatusCondition(conditions, meta.ReadyCondition)
 	if ready == nil {
-		return apiv1alpha1.Progressing, ""
+		return apiv1alpha1.Progressing, "", true
 	}
 	if ready.ObservedGeneration != generation {
-		return apiv1alpha1.Progressing, "Waiting for Flux to reconcile the latest changes"
+		return apiv1alpha1.Progressing, "Waiting for Flux to reconcile the latest changes", true
 	}
 	if ready.Status == metav1.ConditionTrue {
-		return apiv1alpha1.Ready, ""
+		return apiv1alpha1.Ready, "", false
 	}
 	if stalled := apimeta.FindStatusCondition(conditions, meta.StalledCondition); stalled != nil && stalled.Status == metav1.ConditionTrue {
-		return apiv1alpha1.Failed, stalled.Message
+		return apiv1alpha1.Failed, stalled.Message, false
 	}
-	return apiv1alpha1.Progressing, ready.Message
+	// Ready=False or Unknown for the current generation, not stalled. Only Unknown means Flux is busy.
+	// Reconciling=True can't tell busy from failed: Flux keeps it after a failed reconcile until one succeeds.
+	return apiv1alpha1.Progressing, ready.Message, ready.Status == metav1.ConditionUnknown
 }
 
 // helmReleaseStatus is resourceStatus for the HelmRelease. The chart version is set on the OCIRepository,
@@ -338,29 +355,31 @@ func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha
 // still belong to the previous chart. helm-controller records the artifact it last attempted as
 // lastAttemptedRevisionDigest; until that refers to the OCIRepository's current artifact, the HelmRelease
 // is Progressing.
-func helmReleaseStatus(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) (apiv1alpha1.InstancePhase, string) {
-	phase, msg := resourceStatus(hr.Generation, hr.Status.Conditions)
+func helmReleaseStatus(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) (apiv1alpha1.InstancePhase, string, bool) {
+	phase, msg, working := resourceStatus(hr.Generation, hr.Status.Conditions)
 	if phase == apiv1alpha1.Progressing {
-		return phase, msg
+		return phase, msg, working
 	}
 	// phase is Ready or Failed, both referring to the chart helm-controller last attempted. If that
 	// isn't the OCIRepository's current artifact, the verdict belongs to an older chart the HelmRelease
 	// hasn't caught up to yet, so it is still progressing. With no current artifact there is nothing to
 	// catch up to, so keep the HelmRelease's own verdict rather than masking a failure as progress.
-	// Flux's own Ready message is kept: helm-controller can fail on the current chart (e.g. a values or
-	// chart mutation error) before it records a new digest, while a stale Stalled is still set.
+	// Flux's own Ready message is kept. This only lasts until helm-controller reconciles the new artifact:
+	// it deletes Stalled at the start of every reconcile, so a failure on the current chart before the
+	// digest is recorded (e.g. a values error) shows as Ready=False without Stalled and backs off above.
 	// An empty digest with Stalled=True is a stall before any attempt (e.g. an invalid CEL expression), which belongs to the current spec.
 	if hr.Status.LastAttemptedRevisionDigest == "" && apimeta.IsStatusConditionTrue(hr.Status.Conditions, meta.StalledCondition) {
-		return phase, msg
+		return phase, msg, false
 	}
 	if ociRepo.Status.Artifact != nil && !attemptedArtifact(hr.Status.LastAttemptedRevisionDigest, ociRepo.Status.Artifact.Revision) {
 		msg := "Waiting for Flux to apply the current chart"
 		if ready := apimeta.FindStatusCondition(hr.Status.Conditions, meta.ReadyCondition); ready != nil && ready.Status == metav1.ConditionFalse && ready.Message != "" {
 			msg += ": " + ready.Message
 		}
-		return apiv1alpha1.Progressing, msg
+		// The verdict belongs to an older chart; Flux still has to apply the current one, so it is working.
+		return apiv1alpha1.Progressing, msg, true
 	}
-	return phase, msg
+	return phase, msg, false
 }
 
 // artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
